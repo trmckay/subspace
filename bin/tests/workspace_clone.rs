@@ -87,6 +87,9 @@ fn clone_preserves_source_fork_point_for_rebase() {
         None,
         &["project", "init", project.to_str().unwrap(), "--name", "p"],
     );
+    let main = project.join("worktrees/main");
+    fixture.git(&main, &["config", "user.name", "Test"]);
+    fixture.git(&main, &["config", "user.email", "test@example.com"]);
     fixture.commit("main", "base");
     fixture.run(Some("main"), &["branch", "parent"]);
     fixture.commit("parent", "inherited");
