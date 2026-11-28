@@ -72,6 +72,14 @@ pub enum Error {
         anchor: Sha,
     },
 
+    /// The workspace has no stored fork point.
+    #[error("{0} has no parent fork point")]
+    NoParentForkPoint(String),
+
+    /// The stored fork point is not in the workspace history.
+    #[error("{0} fork point is not in its history")]
+    ForkPointOutsideHistory(String),
+
     /// Two revisions share no common ancestor.
     #[error("no common ancestor between {a} and {b}")]
     NoCommonAncestor {

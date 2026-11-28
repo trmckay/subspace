@@ -55,6 +55,24 @@ pub struct UpstreamStatus {
     pub behind: usize,
 }
 
+/// A workspace comparison from the merge base of two revisions to the second revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComparisonRange {
+    /// The first revision.
+    pub from: Sha,
+    /// The second revision.
+    pub to: Sha,
+    /// Their common ancestor.
+    pub base: Sha,
+}
+
+impl ComparisonRange {
+    /// Returns the Git range for diff and log.
+    pub fn git_spec(&self) -> String {
+        format!("{}...{}", self.from.sha(), self.to.sha())
+    }
+}
+
 impl Worktree {
     /// Returns the filesystem path of this worktree.
     pub fn path(&self) -> &Path {
@@ -284,6 +302,15 @@ impl Worktree {
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
         Ok(Sha::new(git2::Oid::from_str(stdout.trim())?))
+    }
+
+    /// Selects a workspace comparison from the merge base of `from` and `to`.
+    pub fn comparison_range(&self, from: &Sha, to: &Sha) -> Result<ComparisonRange> {
+        Ok(ComparisonRange {
+            from: *from,
+            to: *to,
+            base: self.merge_base(from, to)?,
+        })
     }
 
     /// Lists commits reachable from `reachable_from` but not from `excluding`, oldest first (`git
@@ -1306,6 +1333,12 @@ mod tests {
         let main = rev(dir.path(), "HEAD");
 
         assert_eq!(wt.merge_base(&feature, &main).unwrap(), fork);
+        let range = wt.comparison_range(&main, &feature).unwrap();
+        assert_eq!(range.base, fork);
+        assert_eq!(
+            range.git_spec(),
+            format!("{}...{}", main.sha(), feature.sha())
+        );
     }
 
     #[test]
@@ -1321,6 +1354,10 @@ mod tests {
             Err(crate::error::Error::NoCommonAncestor { .. }) => {}
             other => panic!("expected NoCommonAncestor, got {other:?}"),
         }
+        assert!(matches!(
+            wt.comparison_range(&root, &island),
+            Err(crate::error::Error::NoCommonAncestor { .. })
+        ));
     }
 
     #[test]

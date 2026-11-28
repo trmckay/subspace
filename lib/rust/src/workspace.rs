@@ -18,6 +18,22 @@ use crate::{
     worktree::{InProgressOperation, UpstreamStatus, Worktree},
 };
 
+/// The commits of a workspace from its stored fork point to HEAD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitRange {
+    /// The stored fork point.
+    pub base: Sha,
+    /// The current HEAD.
+    pub tip: Sha,
+}
+
+impl CommitRange {
+    /// Returns the Git range for log and diff.
+    pub fn git_spec(&self) -> String {
+        format!("{}..{}", self.base.sha(), self.tip.sha())
+    }
+}
+
 /// Whether the stored anchor of a workspace still agrees with the tip of its parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParentStatus {
@@ -276,6 +292,30 @@ impl Workspace {
         meta.workspaces
             .get(self.name())
             .and_then(|ws| ws.parent.clone())
+    }
+
+    /// Selects commits from the stored fork point to HEAD.
+    pub fn commits_range(&self, meta: &ProjectMeta) -> Result<CommitRange> {
+        let edge = self
+            .parent_edge(meta)
+            .ok_or_else(|| Error::NoParentForkPoint(self.name().to_string()))?;
+        let worktree = self.worktree()?;
+        let tip = worktree.head()?.commit();
+        if !worktree.is_ancestor(&edge.base, &tip)? {
+            return Err(Error::ForkPointOutsideHistory(self.name().to_string()));
+        }
+        Ok(CommitRange {
+            base: edge.base,
+            tip,
+        })
+    }
+
+    /// Returns commits since the stored fork point in Git log order.
+    pub fn commits(&self, meta: &ProjectMeta) -> Result<Vec<Sha>> {
+        let range = self.commits_range(meta)?;
+        let mut commits = self.worktree()?.list_revisions(&range.base, &range.tip)?;
+        commits.reverse();
+        Ok(commits)
     }
 
     /// The name of the parent workspace from the metadata, when the workspace has a parent.
@@ -1390,6 +1430,46 @@ mod tests {
             },
         );
         meta
+    }
+
+    #[test]
+    fn commits_follow_the_stored_fork_point_after_parent_advances() {
+        let (_dir, parent, child, fork) = parent_child();
+        let first = rev(&child.path(), "HEAD");
+        commit(&child.path(), "a\nb\nchild\nnext\n", "next");
+        let second = rev(&child.path(), "HEAD");
+        commit(&parent.path(), "a\nb\nparent\n", "parent advance");
+
+        let meta = meta_with_edge(fork);
+        let range = child.commits_range(&meta).unwrap();
+        assert_eq!(range.base, fork);
+        assert_eq!(range.tip, second);
+        assert_eq!(
+            range.git_spec(),
+            format!("{}..{}", fork.sha(), second.sha())
+        );
+        assert_eq!(child.commits(&meta).unwrap(), vec![second, first]);
+    }
+
+    #[test]
+    fn commits_reject_a_root_or_a_stale_fork_point() {
+        let (_dir, parent, child, fork) = parent_child();
+        let meta = meta_with_edge(fork);
+        assert!(matches!(
+            parent.commits(&meta),
+            Err(Error::NoParentForkPoint(_))
+        ));
+
+        git(&child.path(), &["checkout", "-q", "--orphan", "unrelated"]);
+        commit(&child.path(), "unrelated\n", "unrelated");
+        assert!(matches!(
+            child.commits_range(&meta),
+            Err(Error::ForkPointOutsideHistory(_))
+        ));
+        assert!(matches!(
+            child.commits(&meta),
+            Err(Error::ForkPointOutsideHistory(_))
+        ));
     }
 
     #[test]

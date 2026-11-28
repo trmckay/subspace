@@ -2753,58 +2753,63 @@ fn cmd_tree(
     Ok(())
 }
 
-fn resolve_endpoint(ctx: &Context, state: &GlobalState, key: &str) -> Result<String> {
+fn resolve_endpoint(ctx: &Context, state: &GlobalState, key: &str) -> Result<Sha> {
     let key = if key.is_empty() { "@current" } else { key };
     let ws = ctx.resolve_target(state, key, TargetScope::SameProject)?;
-    Ok(ws.worktree()?.head()?.sha())
+    Ok(ws.worktree()?.head()?.commit())
 }
 
 fn parse_range(ctx: &Context, state: &GlobalState, target: &str) -> Result<String> {
     if let Some((left, right)) = target.split_once("...").or_else(|| target.split_once("..")) {
         let left = resolve_endpoint(ctx, state, left)?;
         let right = resolve_endpoint(ctx, state, right)?;
-        Ok(format_range(left, right))
+        format_range(ctx, &left, &right)
     } else {
         let left = resolve_endpoint(ctx, state, target)?;
         let right = resolve_endpoint(ctx, state, "@current")?;
-        Ok(format!("{left}...{right}"))
+        format_range(ctx, &left, &right)
     }
 }
 
-fn format_range(left: String, right: String) -> String {
-    format!("{left}...{right}")
+fn format_range(ctx: &Context, left: &Sha, right: &Sha) -> Result<String> {
+    Ok(ctx
+        .scope
+        .require_workspace()?
+        .worktree()?
+        .comparison_range(left, right)?
+        .git_spec())
 }
 
 fn flag_range(ctx: &Context, state: &GlobalState, range: &RangeArgs) -> Result<Option<String>> {
     if let (Some(left), Some(right)) = (range.from.as_deref(), range.to.as_deref()) {
         let left = resolve_endpoint(ctx, state, left)?;
         let right = resolve_endpoint(ctx, state, right)?;
-        return Ok(Some(format_range(left, right)));
+        return Ok(Some(format_range(ctx, &left, &right)?));
     }
     if range.parent {
         let left = resolve_endpoint(ctx, state, "@parent")?;
         let right = resolve_endpoint(ctx, state, "@current")?;
-        return Ok(Some(format_range(left, right)));
+        return Ok(Some(format_range(ctx, &left, &right)?));
     }
     if range.root {
         let left = resolve_endpoint(ctx, state, "@root")?;
         let right = resolve_endpoint(ctx, state, "@current")?;
-        return Ok(Some(format_range(left, right)));
+        return Ok(Some(format_range(ctx, &left, &right)?));
     }
     if let Some(ws) = range.in_ws.as_deref() {
         let left = resolve_endpoint(ctx, state, "@parent")?;
         let right = resolve_endpoint(ctx, state, ws)?;
-        return Ok(Some(format_range(left, right)));
+        return Ok(Some(format_range(ctx, &left, &right)?));
     }
     if let Some(ws) = range.from.as_deref() {
         let left = resolve_endpoint(ctx, state, ws)?;
         let right = resolve_endpoint(ctx, state, "@current")?;
-        return Ok(Some(format_range(left, right)));
+        return Ok(Some(format_range(ctx, &left, &right)?));
     }
     if let Some(ws) = range.to.as_deref() {
         let left = resolve_endpoint(ctx, state, "@current")?;
         let right = resolve_endpoint(ctx, state, ws)?;
-        return Ok(Some(format_range(left, right)));
+        return Ok(Some(format_range(ctx, &left, &right)?));
     }
     Ok(None)
 }
@@ -3168,15 +3173,8 @@ fn cmd_commits(
     let ctx = resolve_context(state, cli)?;
     let ws = ctx.scope.require_workspace()?;
     let meta = ws.project().metadata().read()?;
-    let edge = ws
-        .parent_edge(&meta)
-        .ok_or_else(|| anyhow::anyhow!("{} has no parent fork point", ws.name()))?;
+    let range = ws.commits_range(&meta)?.git_spec();
     let wt = ws.worktree()?;
-    let head = wt.head()?;
-    if !wt.is_ancestor(&edge.base, &head)? {
-        bail!("{} fork point is not in its history", ws.name());
-    }
-    let range = format!("{}..{}", edge.base.sha(), head.sha());
     let (settings, extra) =
         take_passthrough_color(capture_settings(cli, settings, out), out.json(), args);
     let mut git_args = vec![git_color_arg(settings)];
