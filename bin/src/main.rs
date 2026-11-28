@@ -203,23 +203,23 @@ enum Cmd {
     /// Print the workspace tree with status indicators.
     #[command(alias = "st")]
     Tree,
-    /// Run `git diff` with a merge-base range, expanding workspace names and @sigils.
+    /// Compare workspace trees from their merge base, expanding names and @sigils.
     #[command(trailing_var_arg = true)]
     Diff {
         #[command(flatten)]
         range: RangeArgs,
         /// A bare workspace or @sigil expands to `<target>...@current`.
-        /// `A..B` and `A...B` pass through. More `git diff` arguments follow.
+        /// `A..B` and `A...B` both use the merge base. More `git diff` arguments follow.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Run `git log` oldest first with a symmetric range, expanding workspace names and @sigils.
+    /// List commits since the merge base, oldest first, expanding names and @sigils.
     #[command(trailing_var_arg = true)]
     Log {
         #[command(flatten)]
         range: RangeArgs,
         /// A bare workspace or @sigil expands to `<target>...@current`.
-        /// `A..B` and `A...B` pass through. More `git log` arguments follow.
+        /// `A..B` and `A...B` both use the merge base. More `git log` arguments follow.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -2747,14 +2747,10 @@ fn resolve_endpoint(ctx: &Context, state: &GlobalState, key: &str) -> Result<Str
 }
 
 fn parse_range(ctx: &Context, state: &GlobalState, target: &str) -> Result<String> {
-    if let Some((left, right)) = target.split_once("...") {
+    if let Some((left, right)) = target.split_once("...").or_else(|| target.split_once("..")) {
         let left = resolve_endpoint(ctx, state, left)?;
         let right = resolve_endpoint(ctx, state, right)?;
-        Ok(format!("{left}...{right}"))
-    } else if let Some((left, right)) = target.split_once("..") {
-        let left = resolve_endpoint(ctx, state, left)?;
-        let right = resolve_endpoint(ctx, state, right)?;
-        Ok(format!("{left}..{right}"))
+        Ok(format_range(left, right))
     } else {
         let left = resolve_endpoint(ctx, state, target)?;
         let right = resolve_endpoint(ctx, state, "@current")?;
@@ -3129,7 +3125,6 @@ fn cmd_log(
         );
     }
     if rev.as_deref().is_some_and(|r| r.contains("...")) {
-        log_args.push("--cherry-pick".to_string());
         log_args.push("--right-only".to_string());
     }
     log_args.extend(extra);
@@ -6492,7 +6487,7 @@ mod tests {
 
         let raw_range = vec!["root..child".to_string()];
         let (rev, extra) = split_target(&ctx, &state, &no_range(), &raw_range).unwrap();
-        assert_eq!(rev.as_deref(), Some(format!("{fork}..{fork}").as_str()));
+        assert_eq!(rev.as_deref(), Some(expected.as_str()));
         assert!(extra.is_empty());
 
         let (rev, extra) = split_target(&ctx, &state, &no_range(), &no_flags).unwrap();
