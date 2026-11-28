@@ -177,7 +177,7 @@ function newWorkspaceArgs(p: ActionCall): string[] {
 	];
 }
 
-const rangeFields = ["from", "to", "rangeMode", "output", "paths"] as const;
+const rangeFields = ["from", "to", "output", "paths"] as const;
 const newWorkspaceFields = ["name", "ref", "branch", "detach", "unstaged"] as const;
 
 export const ACTIONS = {
@@ -245,13 +245,13 @@ export const ACTIONS = {
 		"rewritten",
 	]),
 	tree: read("reads", ["tree"], () => ["tree"], [], [], "array"),
-	diff: read("reads", ["diff"], (p) => ["diff", ...rangeArgs(p)], rangeFields, ["from", "to", "rangeMode"], "object", [
+	diff: read("reads", ["diff"], (p) => ["diff", ...rangeArgs(p)], rangeFields, ["from", "to"], "object", [
 		"command",
 		"range",
 		"args",
 		"stdout",
 	]),
-	log: read("reads", ["log"], (p) => ["log", ...rangeArgs(p)], rangeFields, ["from", "to", "rangeMode"], "object", [
+	log: read("reads", ["log"], (p) => ["log", ...rangeArgs(p)], rangeFields, ["from", "to"], "object", [
 		"command",
 		"range",
 		"args",
@@ -531,10 +531,6 @@ function checkCall(call: ActionCall): ActionDefinition {
 		(typeof call.set !== "string" || call.set.length === 0)
 	)
 		throw new SubspaceBindingError("invalid-call", `The ${call.action} action needs a non-empty set value.`);
-	if (call.action === "diff" && call.rangeMode !== "mergeBase")
-		throw new SubspaceBindingError("invalid-call", "The diff action needs rangeMode mergeBase.");
-	if (call.action === "log" && call.rangeMode !== "symmetric")
-		throw new SubspaceBindingError("invalid-call", "The log action needs rangeMode symmetric.");
 	if (
 		(call.action === "diff" || call.action === "log") &&
 		call.output !== undefined &&

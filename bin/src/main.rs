@@ -1172,7 +1172,7 @@ fn machine_action_fields(name: &str) -> &'static [&'static str] {
         "branchPrefix" | "workspaceBranch" => &["set", "unset"],
         "list" => &["parents"],
         "compare" => &["other"],
-        "diff" | "log" => &["from", "to", "rangeMode", "output", "paths"],
+        "diff" | "log" => &["from", "to", "output", "paths"],
         "commits" => &["diff"],
         "projectRemove" => &["name", "removeDirectory"],
         "projectRename" => &["name", "newName", "noMove"],
@@ -1204,7 +1204,7 @@ fn machine_action_fields(name: &str) -> &'static [&'static str] {
 fn machine_action_required(name: &str) -> &'static [&'static str] {
     match name {
         "compare" => &["other"],
-        "diff" | "log" => &["from", "to", "rangeMode"],
+        "diff" | "log" => &["from", "to"],
         "projectRemove" => &["name"],
         "projectRename" => &["name", "newName"],
         "projectMove" => &["name", "dir"],

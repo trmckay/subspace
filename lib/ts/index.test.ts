@@ -58,20 +58,18 @@ test("selects the stored-fork commit view", () => {
 
 test("validates typed workspace ranges and repository paths", () => {
 	assert.throws(
-		() => actionArgs({ action: "log", from: "main", to: "topic", rangeMode: "symmetric", gitArgs: ["--stat"] }),
+		() => actionArgs({ action: "log", from: "main", to: "topic", gitArgs: ["--stat"] }),
 		/no gitArgs field/,
 	);
 	assert.throws(
-		() => actionArgs({ action: "diff", from: "main", to: "topic", rangeMode: "mergeBase", paths: ["../secret"] }),
+		() => actionArgs({ action: "diff", from: "main", to: "topic", paths: ["../secret"] }),
 		/repository-relative/,
 	);
+	assert.throws(() => actionArgs({ action: "log", from: "main" }), /needs a to field/);
+	assert.throws(() => actionArgs({ action: "diff", to: "topic" }), /needs a from field/);
 	assert.throws(
-		() => actionArgs({ action: "diff", from: "main", to: "topic", rangeMode: "symmetric" }),
-		/needs rangeMode mergeBase/,
-	);
-	assert.throws(
-		() => actionArgs({ action: "log", from: "main", to: "topic", rangeMode: "mergeBase" }),
-		/needs rangeMode symmetric/,
+		() => actionArgs({ action: "log", from: "main", to: "topic", rangeMode: "symmetric" }),
+		/no rangeMode field/,
 	);
 });
 

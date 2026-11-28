@@ -26,9 +26,6 @@ const SCOPE = {
 const RANGE_FIELDS = {
 	from: Type.String({ description: "Required for diff and log. Start workspace name or @sigil." }),
 	to: Type.String({ description: "Required for diff and log. End workspace name or @sigil." }),
-	rangeMode: StringEnum(["mergeBase", "symmetric"] as const, {
-		description: "Required for diff and log. Use `mergeBase` for diff. Use `symmetric` for log. Never omit it.",
-	}),
 	output: Type.Optional(StringEnum(["patch", "stat", "nameOnly"] as const, { description: "Git output mode." })),
 	paths: Type.Optional(Type.Array(Type.String(), { description: "Repository-relative paths to include." })),
 };
@@ -518,8 +515,8 @@ export default function (pi: ExtensionAPI, dependencies: Dependencies = {}): voi
 		promptSnippet: "Run Subspace operations",
 		promptGuidelines: [
 			"Pass only fields whose description names the selected action. Required fields are marked (required).",
-			"For log, pass from, to, and rangeMode=symmetric. For diff, pass from, to, and rangeMode=mergeBase.",
-			"Bad call: log with from and to but no rangeMode. Bad call: compare with output or paths. Compare accepts only other.",
+			"For diff and log, pass both from and to. Both compare from their merge base.",
+			"Bad call: compare with output or paths. Compare accepts only other.",
 		],
 		parameters: actionParams(Object.keys(ACTIONS) as ActionName[]),
 		executionMode: "sequential",
