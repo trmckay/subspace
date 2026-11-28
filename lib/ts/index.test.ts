@@ -206,6 +206,11 @@ test("runs the binding against the real CLI for reads, errors, and cancellation"
 					HOME: dir,
 					XDG_CONFIG_HOME: join(dir, "config"),
 					XDG_STATE_HOME: join(dir, "state"),
+					GIT_CONFIG_GLOBAL: "/dev/null",
+					GIT_CONFIG_SYSTEM: "/dev/null",
+					GIT_CONFIG_COUNT: "1",
+					GIT_CONFIG_KEY_0: "init.defaultBranch",
+					GIT_CONFIG_VALUE_0: "main",
 				},
 			});
 			return { ...result, code: 0, killed: false };
