@@ -151,7 +151,8 @@ function resultSummary(action: ActionName | undefined, value: unknown): string {
 		case "compare":
 			return `${stringField(data, "current") ?? "workspace"} vs ${stringField(data, "workspace") ?? "workspace"}`;
 		case "diff":
-		case "log": {
+		case "log":
+		case "commits": {
 			const stdout = stringField(data, "stdout") ?? "";
 			return stdout.length === 0 ? "No output" : count(lines(stdout), "output line");
 		}
@@ -252,6 +253,9 @@ export const ACTIONS = {
 	tree: { fields: {} },
 	diff: { fields: RANGE_FIELDS },
 	log: { fields: RANGE_FIELDS },
+	commits: {
+		fields: { diff: Type.Optional(Type.Boolean({ description: "Show one diff from the fork point to HEAD." })) },
+	},
 	projectCurrent: { fields: {} },
 	projectList: { fields: {} },
 	projectRemove: {

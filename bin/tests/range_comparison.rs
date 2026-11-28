@@ -35,7 +35,7 @@ fn commit(path: &Path, file: &str, content: &str, subject: &str) {
 #[test]
 fn diff_and_log_compare_from_merge_base_without_patch_filtering() {
     let dir = TempDir::new().unwrap();
-    let run = |args: &[&str]| -> Value {
+    let run_result = |args: &[&str]| -> (bool, Value) {
         let workspace = args
             .windows(2)
             .find(|pair| pair[0] == "-w")
@@ -61,7 +61,11 @@ fn diff_and_log_compare_from_merge_base_without_patch_filtering() {
             .output()
             .unwrap();
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(output.status.success(), "{args:?}: {value}");
+        (output.status.success(), value)
+    };
+    let run = |args: &[&str]| -> Value {
+        let (ok, value) = run_result(args);
+        assert!(ok, "{args:?}: {value}");
         value
     };
     let project = dir.path().join("p");
@@ -84,8 +88,80 @@ fn diff_and_log_compare_from_merge_base_without_patch_filtering() {
 
         let log = run(&["-P", "p", "-w", "child", "log", range, "--format=%s"]);
         let subjects = log["stdout"].as_str().unwrap();
-        assert!(subjects.lines().any(|subject| subject == "child patch"));
-        assert!(subjects.lines().any(|subject| subject == "child"));
-        assert!(!subjects.lines().any(|subject| subject == "parent"));
+        assert_eq!(
+            subjects.lines().collect::<Vec<_>>(),
+            ["child", "child patch"]
+        );
     }
+
+    let own = run(&["-P", "p", "-w", "child", "commits", "--", "--format=%s"]);
+    assert_eq!(own["command"], "log");
+    assert_eq!(
+        own["stdout"].as_str().unwrap().lines().collect::<Vec<_>>(),
+        ["child", "child patch"]
+    );
+    let patch = run(&["-P", "p", "-w", "child", "commits", "--", "-p"]);
+    assert!(patch["stdout"].as_str().unwrap().contains("diff --git"));
+
+    fs::write(child.join("child"), "dirty\n").unwrap();
+    let own_diff = run(&[
+        "-P",
+        "p",
+        "-w",
+        "child",
+        "commits",
+        "--diff",
+        "--",
+        "--name-only",
+    ]);
+    assert_eq!(own_diff["command"], "diff");
+    let files = own_diff["stdout"].as_str().unwrap();
+    assert!(files.lines().any(|file| file == "same"));
+    assert!(files.lines().any(|file| file == "child"));
+    assert!(!files.lines().any(|file| file == "parent"));
+    assert_eq!(
+        files,
+        run(&["-P", "p", "-w", "child", "diff", "--parent", "--name-only"])["stdout"]
+    );
+
+    let (ok, error) = run_result(&["-P", "p", "-w", "main", "commits"]);
+    assert!(!ok);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no parent fork point")
+    );
+
+    git(
+        &parent,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "merge",
+            "--no-ff",
+            "child",
+            "-m",
+            "integrated",
+        ],
+    );
+    let compared = run(&["-P", "p", "-w", "child", "log", "--parent", "--format=%s"]);
+    assert_eq!(compared["stdout"], "");
+    let own_after_merge = run(&["-P", "p", "-w", "child", "commits", "--", "--format=%s"]);
+    assert_eq!(own_after_merge["stdout"], own["stdout"]);
+
+    git(&child, &["checkout", "--", "child"]);
+    git(&child, &["checkout", "--orphan", "unrelated"]);
+    git(&child, &["rm", "-qrf", "."]);
+    commit(&child, "unrelated", "unrelated\n", "unrelated");
+    let (ok, error) = run_result(&["-P", "p", "-w", "child", "commits"]);
+    assert!(!ok);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("fork point is not in its history")
+    );
 }

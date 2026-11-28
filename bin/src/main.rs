@@ -213,7 +213,7 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// List commits since the merge base, oldest first, expanding names and @sigils.
+    /// List commits since the merge base in Git order, expanding names and @sigils.
     #[command(trailing_var_arg = true)]
     Log {
         #[command(flatten)]
@@ -221,6 +221,15 @@ enum Cmd {
         /// A bare workspace or @sigil expands to `<target>...@current`.
         /// `A..B` and `A...B` both use the merge base. More `git log` arguments follow.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Show the workspace's commits since its stored fork point.
+    Commits {
+        /// Show one combined diff instead of the commit log.
+        #[arg(long)]
+        diff: bool,
+        /// Git log or diff arguments after `--`.
+        #[arg(last = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
     /// Add a new workspace from a git ref or another workspace.
@@ -640,6 +649,7 @@ fn json_supported(cmd: &Cmd) -> bool {
             | Cmd::Tree
             | Cmd::Diff { .. }
             | Cmd::Log { .. }
+            | Cmd::Commits { .. }
             | Cmd::Default { .. }
             | Cmd::BranchPrefix { .. }
             | Cmd::WorkspaceBranch { .. }
@@ -1163,6 +1173,7 @@ fn machine_action_fields(name: &str) -> &'static [&'static str] {
         "list" => &["parents"],
         "compare" => &["other"],
         "diff" | "log" => &["from", "to", "rangeMode", "output", "paths"],
+        "commits" => &["diff"],
         "projectRemove" => &["name", "removeDirectory"],
         "projectRename" => &["name", "newName", "noMove"],
         "projectMove" => &["name", "dir"],
@@ -1247,6 +1258,7 @@ fn machine_capabilities() -> serde_json::Value {
         "tree",
         "diff",
         "log",
+        "commits",
         "projectCurrent",
         "projectList",
         "snapshotList",
@@ -1387,6 +1399,7 @@ fn run(cli: &Cli, out: &mut output::Stdio) -> Result<()> {
         Cmd::Tree => cmd_tree(&state, cli, out, settings),
         Cmd::Diff { range, args } => cmd_diff(&state, cli, out, settings, range, args),
         Cmd::Log { range, args } => cmd_log(&state, cli, out, settings, range, args),
+        Cmd::Commits { diff, args } => cmd_commits(&state, cli, out, settings, *diff, args),
         Cmd::Add {
             args,
             parent,
@@ -3113,7 +3126,7 @@ fn cmd_log(
     let (rev, extra) = split_target(&ctx, state, range, args)?;
     let (settings, extra) =
         take_passthrough_color(capture_settings(cli, settings, out), out.json(), extra);
-    let mut log_args: Vec<String> = vec![git_color_arg(settings), "--reverse".to_string()];
+    let mut log_args: Vec<String> = vec![git_color_arg(settings)];
     if let Some(output) = range.output {
         log_args.push(
             match output {
@@ -3137,6 +3150,51 @@ fn cmd_log(
         return report_passthrough(out, "log", rev.as_deref(), &log_args, &run);
     }
     let st = wt.log(rev.as_deref(), &log_args)?;
+    if !st.success() {
+        process::exit(st.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+/// Shows the selected workspace's commits or their combined diff from its fork point.
+fn cmd_commits(
+    state: &GlobalState,
+    cli: &Cli,
+    out: &mut output::Stdio,
+    settings: ClientSettings,
+    diff: bool,
+    args: &[String],
+) -> Result<()> {
+    let ctx = resolve_context(state, cli)?;
+    let ws = ctx.scope.require_workspace()?;
+    let meta = ws.project().metadata().read()?;
+    let edge = ws
+        .parent_edge(&meta)
+        .ok_or_else(|| anyhow::anyhow!("{} has no parent fork point", ws.name()))?;
+    let wt = ws.worktree()?;
+    let head = wt.head()?;
+    if !wt.is_ancestor(&edge.base, &head)? {
+        bail!("{} fork point is not in its history", ws.name());
+    }
+    let range = format!("{}..{}", edge.base.sha(), head.sha());
+    let (settings, extra) =
+        take_passthrough_color(capture_settings(cli, settings, out), out.json(), args);
+    let mut git_args = vec![git_color_arg(settings)];
+    git_args.extend(extra);
+    let command = if diff { "diff" } else { "log" };
+    if out.json() {
+        let run = if diff {
+            wt.diff_captured(Some(&range), &git_args)?
+        } else {
+            wt.log_captured(Some(&range), &git_args)?
+        };
+        return report_passthrough(out, command, Some(&range), &git_args, &run);
+    }
+    let st = if diff {
+        wt.diff(Some(&range), &git_args)?
+    } else {
+        wt.log(Some(&range), &git_args)?
+    };
     if !st.success() {
         process::exit(st.code().unwrap_or(1));
     }
@@ -6320,6 +6378,8 @@ mod tests {
             vec!["subspace", "log", "child"],
             vec!["subspace", "log", "a..b"],
             vec!["subspace", "log", "a...b"],
+            vec!["subspace", "commits"],
+            vec!["subspace", "commits", "--diff"],
         ] {
             assert!(
                 json_supported(&Cli::parse_from(&argv).command),
@@ -8074,6 +8134,7 @@ mod tests {
         &["subspace", "tree"],
         &["subspace", "diff"],
         &["subspace", "log"],
+        &["subspace", "commits"],
         &["subspace", "project", "current"],
         &["subspace", "project", "list"],
         &["subspace", "project", "remove", "tide"],
@@ -8141,6 +8202,7 @@ mod tests {
             Cmd::Tree => "tree".to_string(),
             Cmd::Diff { .. } => "diff".to_string(),
             Cmd::Log { .. } => "log".to_string(),
+            Cmd::Commits { .. } => "commits".to_string(),
             Cmd::Add { .. } => "add".to_string(),
             Cmd::Branch { .. } => "branch".to_string(),
             Cmd::Clone { .. } => "clone".to_string(),
@@ -8341,13 +8403,14 @@ mod tests {
         assert!(Cli::try_parse_from(["subspace", "git", "status"]).is_err());
     }
 
-    /// Parses `argv` and returns the raw trailing arguments that its `diff` or `log` collected,
-    /// with the parsed CLI that holds them.
+    /// Parses `argv` and returns its CLI and trailing Git arguments.
     fn trailing(argv: &[&str]) -> (Cli, Vec<String>) {
         let cli = Cli::parse_from(argv);
         let args = match &cli.command {
-            Cmd::Diff { args, .. } | Cmd::Log { args, .. } => args.clone(),
-            _ => panic!("expected a diff or log command"),
+            Cmd::Diff { args, .. } | Cmd::Log { args, .. } | Cmd::Commits { args, .. } => {
+                args.clone()
+            }
+            _ => panic!("expected a Git passthrough command"),
         };
         (cli, args)
     }
@@ -8363,6 +8426,13 @@ mod tests {
         let (cli, args) = trailing(argv);
         let (settings, rest) = take_passthrough_color(cli.settings(false, false), json, &args);
         (git_color_arg(settings), rest)
+    }
+
+    #[test]
+    fn commits_passes_the_git_patch_flag_after_the_separator() {
+        let (cli, args) = trailing(&["subspace", "commits", "--", "-p"]);
+        assert!(!cli.project_scope);
+        assert_eq!(args, ["-p"]);
     }
 
     #[test]

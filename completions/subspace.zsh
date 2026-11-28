@@ -131,7 +131,8 @@ function _subspace() {
                 'workspace-branch:print or set the branch recorded for workspace repair'
                 'project:project commands (remove, list, clone, init, current)'
                 'diff:run git diff with workspace/sigil expansion'
-                'log:run git log oldest first with workspace/sigil expansion'
+                'log:run git log with workspace/sigil expansion'
+                'commits:show commits since the stored fork point'
                 'merge:merge workspace into current'
                 'path:print workspace or project path'
                 'children:show children of current workspace'
@@ -252,13 +253,17 @@ function _subspace() {
                         '--color[when to use color output]:when:(always never auto)' \
                         '--output[git output mode]:mode:(patch stat name-only)' \
                         '*--path[include a repository-relative path]:path:_files' \
-                        '--parent[@parent...@current (cherry-pick filtered)]' \
-                        '--root[@root...@current (cherry-pick filtered)]' \
-                        '--in[@parent...<ws> (cherry-pick filtered)]:workspace:_subspace_names' \
-                        '--from[<ws>...@current (cherry-pick filtered)]:workspace:_subspace_names' \
-                        '--to[@current...<ws> (cherry-pick filtered)]:workspace:_subspace_names' \
+                        '--parent[@parent...@current]' \
+                        '--root[@root...@current]' \
+                        '--in[@parent...<ws>]:workspace:_subspace_names' \
+                        '--from[<ws>...@current]:workspace:_subspace_names' \
+                        '--to[@current...<ws>]:workspace:_subspace_names' \
                         '1::ref or A..B / A...B range:_subspace_range' \
                         '*:git log args:' ;;
+                commits)
+                    _arguments \
+                        '--diff[show one combined diff from the fork point to HEAD]' \
+                        '*:git log or diff args:' ;;
                 merge)
                     _arguments \
                         '1:source workspace:_subspace_names' \

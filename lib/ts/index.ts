@@ -42,6 +42,7 @@ export const ACTION_GROUPS = {
 		"tree",
 		"diff",
 		"log",
+		"commits",
 		"projectCurrent",
 		"projectList",
 		"snapshotList",
@@ -251,6 +252,12 @@ export const ACTIONS = {
 		"stdout",
 	]),
 	log: read("reads", ["log"], (p) => ["log", ...rangeArgs(p)], rangeFields, ["from", "to", "rangeMode"], "object", [
+		"command",
+		"range",
+		"args",
+		"stdout",
+	]),
+	commits: read("reads", ["commits"], (p) => ["commits", ...flag("--diff", p.diff)], ["diff"], [], "object", [
 		"command",
 		"range",
 		"args",

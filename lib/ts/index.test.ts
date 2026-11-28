@@ -50,6 +50,12 @@ test("defines every action once and no generic Git action", () => {
 	}
 });
 
+test("selects the stored-fork commit view", () => {
+	assert.deepEqual(actionArgs({ action: "commits", workspace: "work" }).slice(-1), ["commits"]);
+	assert.deepEqual(actionArgs({ action: "commits", workspace: "work", diff: true }).slice(-2), ["commits", "--diff"]);
+	assert.throws(() => actionArgs({ action: "commits", from: "main" }), /no from field/);
+});
+
 test("validates typed workspace ranges and repository paths", () => {
 	assert.throws(
 		() => actionArgs({ action: "log", from: "main", to: "topic", rangeMode: "symmetric", gitArgs: ["--stat"] }),

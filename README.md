@@ -6,8 +6,7 @@ Subspace is a library and CLI tool for managing a tree of Git worktrees.
 
 ### CLI
 
-Rustup selects the pinned toolchain and its Clippy and Rustfmt components.
-Install with cargo.
+Install with cargo
 
 ```sh
 cargo install --locked --path bin
