@@ -227,7 +227,9 @@ pub struct MergeJson<'a> {
     pub workspace: &'a str,
     pub source: &'a str,
     pub squash: bool,
+    pub staged: bool,
     pub unstaged: bool,
+    pub untracked: bool,
     pub commits: Vec<Sha>,
     pub removed: Option<MergeRemovedJson>,
 }
@@ -243,7 +245,9 @@ pub struct IntegrationPlan {
     pub anchors: Vec<String>,
     pub changed_paths: Vec<String>,
     pub overlap_paths: Vec<String>,
+    pub requested_staged_paths: Vec<String>,
     pub requested_unstaged_paths: Vec<String>,
+    pub requested_untracked_paths: Vec<String>,
     pub untracked_collisions: Vec<String>,
     pub stopped: bool,
 }

@@ -173,12 +173,14 @@ function newWorkspaceArgs(p: ActionCall): string[] {
 		...pos(p.ref),
 		...opt("--branch", p.branch),
 		...flag("--detach", p.detach),
+		...flag("--staged", p.staged),
 		...flag("--unstaged", p.unstaged),
+		...flag("--untracked", p.untracked),
 	];
 }
 
 const rangeFields = ["from", "to", "output", "paths"] as const;
-const newWorkspaceFields = ["name", "ref", "branch", "detach", "unstaged"] as const;
+const newWorkspaceFields = ["name", "ref", "branch", "detach", "staged", "unstaged", "untracked"] as const;
 
 export const ACTIONS = {
 	current: read("reads", ["current"], () => ["current"], [], [], "object", ["project", "name"]),
@@ -384,12 +386,14 @@ export const ACTIONS = {
 			...pos(p.mergeSource),
 			...opt("--squash", p.squash),
 			...flag("--all", p.all),
+			...flag("--staged", p.staged),
 			...flag("--unstaged", p.unstaged),
+			...flag("--untracked", p.untracked),
 			...flag("--remove", p.remove),
 			...flag("--delete-branch", p.deleteBranch),
 			"--preview",
 		],
-		["mergeSource", "squash", "all", "unstaged", "remove", "deleteBranch"],
+		["mergeSource", "squash", "all", "staged", "unstaged", "untracked", "remove", "deleteBranch"],
 		["mergeSource"],
 		"object",
 		["plan"],
@@ -402,11 +406,13 @@ export const ACTIONS = {
 			...pos(p.mergeSource),
 			...opt("--squash", p.squash),
 			...flag("--all", p.all),
+			...flag("--staged", p.staged),
 			...flag("--unstaged", p.unstaged),
+			...flag("--untracked", p.untracked),
 			...flag("--remove", p.remove),
 			...flag("--delete-branch", p.deleteBranch),
 		],
-		["mergeSource", "squash", "all", "unstaged", "remove", "deleteBranch"],
+		["mergeSource", "squash", "all", "staged", "unstaged", "untracked", "remove", "deleteBranch"],
 		["mergeSource"],
 		"object",
 		["project", "workspace", "source", "squash", "commits"],

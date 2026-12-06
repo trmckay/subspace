@@ -303,9 +303,15 @@ enum Cmd {
         /// Replay every source commit since the common ancestor with the destination.
         #[arg(long, conflicts_with = "recovery")]
         all: bool,
-        /// Also bring unstaged changes and untracked files.
+        /// Also bring staged changes.
+        #[arg(long, conflicts_with = "recovery")]
+        staged: bool,
+        /// Also bring unstaged changes.
         #[arg(long, conflicts_with = "recovery")]
         unstaged: bool,
+        /// Also bring untracked files.
+        #[arg(long, conflicts_with = "recovery")]
+        untracked: bool,
         /// Remove the source workspace after a successful merge.
         #[arg(long, conflicts_with = "recovery")]
         remove: bool,
@@ -367,9 +373,15 @@ struct AddArgs {
     /// Check out the start point with a detached HEAD, on no branch.
     #[arg(long)]
     detach: bool,
-    /// Carry unstaged changes and untracked files from the parent workspace.
+    /// Carry staged changes from the parent workspace.
+    #[arg(long)]
+    staged: bool,
+    /// Carry unstaged changes from the parent workspace.
     #[arg(long)]
     unstaged: bool,
+    /// Carry untracked files from the parent workspace.
+    #[arg(long)]
+    untracked: bool,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum, Serialize)]
@@ -811,7 +823,7 @@ fn mutation_effects(state: &GlobalState, cli: &Cli, action: &str) -> Result<serd
                 .map(|s| ctx.resolve_target(state, s, TargetScope::SameProject))
                 .transpose()?;
             Ok(
-                serde_json::json!({"kind":"workspace", "operation":if matches!(cli.command, Cmd::Clone { .. }) { "clone" } else { "add" }, "project":project.name(), "name":args.name, "path":Workspace::new(project.clone(), args.name.clone()).path(), "parent":parent_name, "parent_of":child.map(|ws| ws.name().to_string()), "ref":args.git_ref, "branch":args.branch, "detach":args.detach, "unstaged":args.unstaged}),
+                serde_json::json!({"kind":"workspace", "operation":if matches!(cli.command, Cmd::Clone { .. }) { "clone" } else { "add" }, "project":project.name(), "name":args.name, "path":Workspace::new(project.clone(), args.name.clone()).path(), "parent":parent_name, "parent_of":child.map(|ws| ws.name().to_string()), "ref":args.git_ref, "branch":args.branch, "detach":args.detach, "staged":args.staged, "unstaged":args.unstaged, "untracked":args.untracked}),
             )
         }
         Cmd::Remove {
@@ -926,7 +938,9 @@ fn cmd_mutation_preview(
             anchors: Vec::new(),
             changed_paths: Vec::new(),
             overlap_paths: Vec::new(),
+            requested_staged_paths: Vec::new(),
             requested_unstaged_paths: Vec::new(),
+            requested_untracked_paths: Vec::new(),
             untracked_collisions: Vec::new(),
             stopped: false,
         },
@@ -964,8 +978,22 @@ fn committed_paths(wt: &Worktree, commits: &[Sha]) -> Result<Vec<String>> {
     Ok(paths)
 }
 
+fn cli_staged(command: &Cmd) -> bool {
+    matches!(command, Cmd::Merge { staged: true, .. })
+}
+
 fn cli_unstaged(command: &Cmd) -> bool {
     matches!(command, Cmd::Merge { unstaged: true, .. })
+}
+
+fn cli_untracked(command: &Cmd) -> bool {
+    matches!(
+        command,
+        Cmd::Merge {
+            untracked: true,
+            ..
+        }
+    )
 }
 
 fn merge_commits(
@@ -1011,7 +1039,9 @@ fn integration_preview_in_context(
     let mut anchors = Vec::new();
     let changed: Vec<String>;
     let mut overlap: Vec<String>;
+    let mut requested_staged = Vec::new();
     let mut requested = Vec::new();
+    let mut requested_untracked = Vec::new();
     let mut collisions = Vec::new();
     let mut stopped = false;
     let summary;
@@ -1036,9 +1066,37 @@ fn integration_preview_in_context(
             dropped = skipped.iter().map(|sha| sha.sha()).collect();
             let source_status = source_wt.status()?;
             let destination_status = wt.status()?;
-            if cli_unstaged(&cli.command) {
-                requested = integration_paths(&source_status);
+            if cli_staged(&cli.command) {
+                requested_staged.extend(
+                    source_status
+                        .index
+                        .iter()
+                        .map(|(path, _)| path.display().to_string()),
+                );
             }
+            if cli_unstaged(&cli.command) {
+                requested.extend(
+                    source_status
+                        .worktree
+                        .iter()
+                        .filter(|(_, kind)| *kind != GitFileStatus::Untracked)
+                        .map(|(path, _)| path.display().to_string()),
+                );
+            }
+            if cli_untracked(&cli.command) {
+                requested_untracked.extend(
+                    source_status
+                        .worktree
+                        .iter()
+                        .filter(|(_, kind)| *kind == GitFileStatus::Untracked)
+                        .map(|(path, _)| path.display().to_string()),
+                );
+            }
+            requested_staged.sort();
+            requested_staged.dedup();
+            requested.sort();
+            requested.dedup();
+            requested_untracked.sort();
             let destination_dirty = integration_paths(&destination_status);
             let merge_base = wt.merge_base(&base, &source_head)?;
             let destination_commits = wt.list_revisions(&merge_base, &base)?;
@@ -1047,7 +1105,9 @@ fn integration_preview_in_context(
             let source_committed = committed_paths(&wt, &source_candidates)?;
             let destination_committed = committed_paths(&wt, &destination_commits)?;
             overlap = common_paths(&source_committed, &destination_committed);
+            overlap.extend(common_paths(&requested_staged, &destination_dirty));
             overlap.extend(common_paths(&requested, &destination_dirty));
+            overlap.extend(common_paths(&requested_untracked, &destination_dirty));
             overlap.sort();
             overlap.dedup();
             let destination_untracked: HashSet<String> = destination_status
@@ -1061,6 +1121,7 @@ fn integration_preview_in_context(
             collisions = source_status
                 .worktree
                 .iter()
+                .filter(|_| cli_untracked(&cli.command))
                 .filter_map(|(path, status)| {
                     let value = path.display().to_string();
                     (status == &GitFileStatus::Untracked
@@ -1133,7 +1194,9 @@ fn integration_preview_in_context(
                 Cmd::Merge {
                     source,
                     squash,
+                    staged,
                     unstaged,
+                    untracked,
                     remove,
                     delete_branch,
                     all,
@@ -1141,9 +1204,9 @@ fn integration_preview_in_context(
                 } => serde_json::json!({
                     "kind":"integration", "operation":"merge", "all":all, "source":ctx.resolve_target(state, source.as_deref().ok_or_else(|| anyhow::anyhow!("merge source required"))?, TargetScope::SameProject)?.name(), "destination":ws.name(),
                     "source_path":ctx.resolve_target(state, source.as_deref().ok_or_else(|| anyhow::anyhow!("merge source required"))?, TargetScope::SameProject)?.path(), "destination_path":ws.path(),
-                    "squash":squash.is_some(), "unstaged":unstaged, "remove":remove, "delete_branch":delete_branch,
+                    "squash":squash.is_some(), "staged":staged, "unstaged":unstaged, "untracked":untracked, "remove":remove, "delete_branch":delete_branch,
                     "applied_commits":applied.clone(), "dropped_commits":dropped.clone(), "changed_paths":changed.clone(), "overlap_paths":overlap.clone(),
-                    "requested_unstaged_paths":requested.clone(), "untracked_collisions":collisions.clone()
+                    "requested_staged_paths":requested_staged.clone(), "requested_unstaged_paths":requested.clone(), "requested_untracked_paths":requested_untracked.clone(), "untracked_collisions":collisions.clone()
                 }),
                 Cmd::Rebase { base, all, .. } => serde_json::json!({
                     "kind":"integration", "operation":"rebase", "action":"rebase",
@@ -1159,7 +1222,9 @@ fn integration_preview_in_context(
             anchors,
             changed_paths: changed,
             overlap_paths: overlap,
+            requested_staged_paths: requested_staged,
             requested_unstaged_paths: requested,
+            requested_untracked_paths: requested_untracked,
             untracked_collisions: collisions,
             stopped,
         },
@@ -1180,9 +1245,25 @@ fn machine_action_fields(name: &str) -> &'static [&'static str] {
         "projectClone" => &["remote", "dir", "name"],
         "projectInit" => &["path", "name"],
         "add" => &[
-            "name", "ref", "branch", "detach", "unstaged", "parent", "parentOf",
+            "name",
+            "ref",
+            "branch",
+            "detach",
+            "staged",
+            "unstaged",
+            "untracked",
+            "parent",
+            "parentOf",
         ],
-        "branch" | "clone" => &["name", "ref", "branch", "detach", "unstaged"],
+        "branch" | "clone" => &[
+            "name",
+            "ref",
+            "branch",
+            "detach",
+            "staged",
+            "unstaged",
+            "untracked",
+        ],
         "remove" => &["target", "keepBranch", "recursive", "force"],
         "rename" => &["target", "newName"],
         "repair" => &["dryRun"],
@@ -1190,7 +1271,9 @@ fn machine_action_fields(name: &str) -> &'static [&'static str] {
             "mergeSource",
             "squash",
             "all",
+            "staged",
             "unstaged",
+            "untracked",
             "remove",
             "deleteBranch",
         ],
@@ -1454,7 +1537,9 @@ fn run(cli: &Cli, out: &mut output::Stdio) -> Result<()> {
             source,
             squash,
             all,
+            staged,
             unstaged,
+            untracked,
             remove,
             delete_branch,
             ..
@@ -1469,7 +1554,9 @@ fn run(cli: &Cli, out: &mut output::Stdio) -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("merge source required"))?,
             squash.as_deref(),
             *all,
+            *staged,
             *unstaged,
+            *untracked,
             *remove,
             *delete_branch,
         ),
@@ -3305,9 +3392,12 @@ fn cmd_add(
         git_ref,
         branch,
         detach,
+        staged,
         unstaged,
+        untracked,
     } = args;
-    let (branch, detach, unstaged) = (branch.as_deref(), *detach, *unstaged);
+    let (branch, detach, staged, unstaged, untracked) =
+        (branch.as_deref(), *detach, *staged, *unstaged, *untracked);
 
     let ctx = resolve_context(state, cli)?;
     let project = ctx.scope.project();
@@ -3355,8 +3445,8 @@ fn cmd_add(
         }
     };
 
-    if unstaged && parent_ws.is_none() && source.is_none() {
-        bail!("--unstaged requires a parent workspace to copy working-tree state from");
+    if (staged || unstaged || untracked) && parent_ws.is_none() && source.is_none() {
+        bail!("working-tree flags require a source workspace");
     }
 
     let mut start = if let Some(former_parent) = parent_ws
@@ -3502,13 +3592,17 @@ fn cmd_add(
         })?;
     }
 
-    if unstaged {
+    if staged || unstaged || untracked {
         let from_ws = source
             .or(parent_ws.as_ref())
-            .expect("checked --unstaged source");
+            .expect("checked working-tree source");
+        let new_wt = new_ws.worktree()?;
         from_ws
             .worktree()?
-            .merge_working_tree(&lock, &new_ws.worktree()?)?;
+            .merge_working_tree(&lock, &new_wt, staged, unstaged, untracked)?;
+        if staged || unstaged {
+            new_wt.unstage_all(&lock)?;
+        }
     }
 
     drop(lock);
@@ -4098,11 +4192,47 @@ fn cmd_merge(
     source: &str,
     squash: Option<&str>,
     all: bool,
+    staged: bool,
     unstaged: bool,
+    untracked: bool,
     remove: bool,
     delete_branch: bool,
 ) -> Result<()> {
-    let ctx = resolve_context(state, cli)?;
+    cmd_merge_in_context(
+        state,
+        cli,
+        hooks,
+        settings,
+        out,
+        resolve_context(state, cli)?,
+        source,
+        squash,
+        all,
+        staged,
+        unstaged,
+        untracked,
+        remove,
+        delete_branch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_merge_in_context(
+    state: &GlobalState,
+    cli: &Cli,
+    hooks: &HookRunner,
+    settings: ClientSettings,
+    out: &mut output::Stdio,
+    ctx: Context,
+    source: &str,
+    squash: Option<&str>,
+    all: bool,
+    staged: bool,
+    unstaged: bool,
+    untracked: bool,
+    remove: bool,
+    delete_branch: bool,
+) -> Result<()> {
     let dest_ws = ctx.scope.require_workspace()?;
     let source_ws = ctx.resolve_target(state, source, TargetScope::SameProject)?;
     let project = ctx.scope.project();
@@ -4122,6 +4252,26 @@ fn cmd_merge(
     let base_head = dest_wt.head()?;
     let source_wt = source_ws.worktree()?;
     let source_head = source_wt.head()?;
+    let source_status = source_wt.status()?;
+    let staged_dirty = !source_status.index.is_empty();
+    let unstaged_dirty = source_status
+        .worktree
+        .iter()
+        .any(|(_, kind)| *kind != GitFileStatus::Untracked);
+    let untracked_dirty = source_status
+        .worktree
+        .iter()
+        .any(|(_, kind)| *kind == GitFileStatus::Untracked);
+    if remove
+        && ((staged_dirty && !staged)
+            || (unstaged_dirty && !unstaged)
+            || (untracked_dirty && !untracked))
+    {
+        bail!("--remove requires flags for every uncommitted source change");
+    }
+    if squash.is_none() && (staged || unstaged) && !dest_wt.status()?.index.is_empty() {
+        bail!("working-tree merge requires an unstaged destination index");
+    }
 
     let (commits, _, _) = merge_commits(
         &dest_wt,
@@ -4132,12 +4282,8 @@ fn cmd_merge(
     )?;
 
     if settings.interactive {
-        let no_changes = if unstaged {
-            let status = source_wt.status()?;
-            status.index.is_empty() && status.worktree.is_empty()
-        } else {
-            true
-        };
+        let no_changes =
+            !(staged && staged_dirty || unstaged && unstaged_dirty || untracked && untracked_dirty);
         if commits.is_empty() && no_changes {
             out.diagnostic("nothing to merge");
             out.success(&machine::MergeJson {
@@ -4145,7 +4291,9 @@ fn cmd_merge(
                 workspace: dest_ws.name(),
                 source: source_ws.name(),
                 squash: squash.is_some(),
+                staged,
                 unstaged,
+                untracked,
                 commits: Vec::new(),
                 removed: None,
             })?;
@@ -4190,10 +4338,18 @@ fn cmd_merge(
         }
     }
 
-    if squash.is_some() && commits.is_empty() {
+    if squash.is_some()
+        && commits.is_empty()
+        && !(staged && staged_dirty || unstaged && unstaged_dirty || untracked && untracked_dirty)
+    {
         bail!("nothing to merge");
     }
 
+    let destination_stash = if squash.is_some() {
+        dest_wt.stash_destination(&lock)?
+    } else {
+        None
+    };
     project.metadata().update(&lock, |metadata| {
         if let Some(entry) = metadata.workspaces.get_mut(dest_ws.name()) {
             entry.integration = Some(IntegrationState {
@@ -4202,7 +4358,9 @@ fn cmd_merge(
                     name: dest_ws.name().to_string(),
                     base: base_head.commit(),
                 }),
-                mode: "merge".to_string(),
+                mode: destination_stash
+                    .as_ref()
+                    .map_or_else(|| "merge".to_string(), |sha| format!("merge:stash:{sha}")),
                 squash_message: squash.map(str::to_string),
             });
         }
@@ -4224,25 +4382,42 @@ fn cmd_merge(
                     dest_wt.cherry_pick_commits(&lock, &commits, settings)?;
                 }
             }
-            if unstaged {
-                source_wt.merge_working_tree(&lock, &dest_wt)?;
+            if staged || unstaged || untracked {
+                source_wt.merge_working_tree(&lock, &dest_wt, staged, unstaged, untracked)?;
+                if staged || unstaged {
+                    dest_wt.unstage_all(&lock)?;
+                }
             }
         }
         Some(message) => {
-            let run = dest_wt.stage_commits_captured(&lock, &commits)?;
-            for line in run.stdout.lines() {
-                out.note(line);
+            if !commits.is_empty() {
+                let run = dest_wt.stage_commits_captured(&lock, &commits)?;
+                for line in run.stdout.lines() {
+                    out.note(line);
+                }
+                if !run.status.success() {
+                    bail!("git exited with status {}", exit_code(&run.status));
+                }
             }
-            if !run.status.success() {
-                bail!("git exited with status {}", exit_code(&run.status));
+            if staged || unstaged || untracked {
+                source_wt.merge_working_tree(&lock, &dest_wt, staged, unstaged, untracked)?;
+                let run = dest_wt.stage_all_captured(&lock)?;
+                if !run.status.success() {
+                    bail!("git exited with status {}", exit_code(&run.status));
+                }
             }
             if dest_wt.status()?.index.is_empty() {
+                let restored = destination_stash
+                    .as_ref()
+                    .map(|sha| restore_destination_changes(&dest_wt, &lock, sha))
+                    .transpose();
                 project.metadata().update(&lock, |metadata| {
                     if let Some(entry) = metadata.workspaces.get_mut(dest_ws.name()) {
                         entry.integration = None;
                     }
                     Ok(())
                 })?;
+                restored?;
                 bail!("nothing to merge");
             }
             let run = dest_wt.create_commit_captured(&lock, message)?;
@@ -4252,10 +4427,20 @@ fn cmd_merge(
             if !run.status.success() {
                 bail!("git exited with status {}", exit_code(&run.status));
             }
-            if unstaged {
-                source_wt.merge_working_tree(&lock, &dest_wt)?;
-            }
         }
+    }
+
+    if let Some(sha) = &destination_stash {
+        let restored = restore_destination_changes(&dest_wt, &lock, sha);
+        if restored.is_err() {
+            project.metadata().update(&lock, |metadata| {
+                if let Some(entry) = metadata.workspaces.get_mut(dest_ws.name()) {
+                    entry.integration = None;
+                }
+                Ok(())
+            })?;
+        }
+        restored?;
     }
 
     let should_remove = if remove && settings.interactive {
@@ -4279,6 +4464,9 @@ fn cmd_merge(
         }
         for fields in &reparented_fields {
             hooks.run(HookKind::WorkspaceReparent, Phase::Pre, fields)?;
+        }
+        if staged || unstaged || untracked {
+            source_wt.discard_working_tree(&lock, staged, unstaged, untracked)?;
         }
         let (record, pending) = remove_merged_source(
             &lock,
@@ -4310,7 +4498,9 @@ fn cmd_merge(
         workspace: dest_ws.name(),
         source: source_ws.name(),
         squash: squash.is_some(),
+        staged,
         unstaged,
+        untracked,
         commits,
         removed,
     })?;
@@ -4473,6 +4663,17 @@ fn complete_merge_recovery(
     })
 }
 
+fn restore_destination_changes(worktree: &Worktree, lock: &ProjectLock, sha: &str) -> Result<()> {
+    let result = worktree.apply_destination_stash(lock, sha)?;
+    if !result.status.success() {
+        worktree.unstage_all(lock)?;
+        bail!("could not restore destination changes; saved stash: {sha}");
+    }
+    worktree.unstage_all(lock)?;
+    worktree.drop_destination_stash(lock, sha)?;
+    Ok(())
+}
+
 #[derive(Debug)]
 struct IntegrationRecovery {
     operation: &'static str,
@@ -4487,7 +4688,8 @@ fn finish_integration_recovery(
     integration: &IntegrationState,
     continue_integration: bool,
 ) -> Result<IntegrationRecovery> {
-    let (operation, outcome, parent) = if integration.mode == "merge" {
+    let stash = integration.mode.strip_prefix("merge:stash:");
+    let (operation, outcome, parent) = if integration.mode == "merge" || stash.is_some() {
         (
             "merge",
             complete_merge_recovery(
@@ -4520,6 +4722,9 @@ fn finish_integration_recovery(
             },
         )
     };
+    let restored = stash
+        .map(|sha| restore_destination_changes(worktree, lock, sha))
+        .transpose();
     project.metadata().update(lock, |metadata| {
         if let Some(entry) = metadata.workspaces.get_mut(workspace.name()) {
             if let Some(parent) = parent {
@@ -4529,12 +4734,14 @@ fn finish_integration_recovery(
         }
         Ok(())
     })?;
+    restored?;
     Ok(IntegrationRecovery { operation, outcome })
 }
 
 fn recovery_operation(integration: &IntegrationState) -> Result<&'static str> {
     match integration.mode.as_str() {
         "merge" => Ok("merge"),
+        mode if mode.starts_with("merge:stash:") => Ok("merge"),
         mode if mode.starts_with("rebase:") => Ok("rebase"),
         _ => bail!("invalid stored integration mode"),
     }
@@ -4849,7 +5056,9 @@ fn cmd_snapshot_restore(
         git_ref: Some(commit.sha()),
         branch: None,
         detach: false,
+        staged: false,
         unstaged: false,
+        untracked: false,
     };
     cmd_add(
         state,
@@ -4961,7 +5170,9 @@ mod tests {
             workspace: "root",
             source: "work",
             squash: false,
+            staged: false,
             unstaged: false,
+            untracked: false,
             commits: vec![Sha::from_hex("0123456789012345678901234567890123456789").unwrap()],
             removed: None,
         });
@@ -4972,7 +5183,9 @@ mod tests {
                 "workspace": "root",
                 "source": "work",
                 "squash": false,
+                "staged": false,
                 "unstaged": false,
+                "untracked": false,
                 "commits": ["0123456789012345678901234567890123456789"],
                 "removed": null,
             }),
@@ -4988,7 +5201,9 @@ mod tests {
             workspace: "root",
             source: "work",
             squash: true,
+            staged: true,
             unstaged: true,
+            untracked: true,
             commits: Vec::new(),
             removed: Some(machine::MergeRemovedJson {
                 workspace: "work".to_string(),
@@ -6935,6 +7150,66 @@ mod tests {
         to_value(&integration_preview_in_context(&fixture.state, &cli, ctx).unwrap())
     }
 
+    fn merge_fixture(
+        fixture: &InspectionFixture,
+        squash: Option<&str>,
+        staged: bool,
+        unstaged: bool,
+        untracked: bool,
+        remove: bool,
+    ) -> Result<()> {
+        let lock = fixture.project.lock("test")?;
+        fixture.project.metadata().update(&lock, |meta| {
+            meta.default = Some("root".to_string());
+            Ok(())
+        })?;
+        drop(lock);
+        let cli = Cli {
+            project_name: Some("proj".to_string()),
+            project_scope: false,
+            workspace_name: Some("root".to_string()),
+            color: ColorChoice::Never,
+            interactive: false,
+            no_interactive: true,
+            quiet: false,
+            verbose: false,
+            json: true,
+            preview: false,
+            command: Cmd::Merge {
+                source: Some("child".to_string()),
+                squash: squash.map(str::to_string),
+                all: false,
+                staged,
+                unstaged,
+                untracked,
+                remove,
+                delete_branch: false,
+                resume: false,
+                abort: false,
+            },
+        };
+        cmd_merge_in_context(
+            &fixture.state,
+            &cli,
+            &HookRunner::new(Default::default(), subspace::hook::Stdout::Diagnostic),
+            ClientSettings {
+                color: false,
+                interactive: false,
+                verbosity: Verbosity::Normal,
+            },
+            &mut output::Stdio::stdio(true, Verbosity::Normal),
+            Context::for_workspace(Workspace::new(fixture.project.clone(), "root".to_string())),
+            "child",
+            squash,
+            false,
+            staged,
+            unstaged,
+            untracked,
+            remove,
+            false,
+        )
+    }
+
     fn inspection_document(fixture: &InspectionFixture, command: Cmd) -> serde_json::Value {
         let cli = Cli {
             project_name: Some("proj".to_string()),
@@ -7117,6 +7392,268 @@ mod tests {
     }
 
     #[test]
+    fn squash_merge_includes_commits_tracked_changes_and_untracked_files() {
+        let fixture = inspection_fixture();
+        let starting_head = Sha::from_hex(&git_head(&fixture.root)).unwrap();
+        std::fs::write(fixture.child.join("committed.txt"), "commit\n").unwrap();
+        git(&fixture.child, &["add", "committed.txt"]);
+        git(&fixture.child, &["commit", "-q", "-m", "child"]);
+        std::fs::write(fixture.child.join("base.txt"), "tracked\n").unwrap();
+        std::fs::write(fixture.child.join("staged.txt"), "staged\n").unwrap();
+        git(&fixture.child, &["add", "staged.txt"]);
+        std::fs::write(fixture.child.join("new.txt"), "untracked\n").unwrap();
+
+        merge_fixture(&fixture, Some("combined"), true, true, true, true).unwrap();
+
+        let wt = Workspace::new(fixture.project.clone(), "root".to_string())
+            .worktree()
+            .unwrap();
+        assert_eq!(
+            wt.list_revisions(&starting_head, &wt.head().unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("base.txt")).unwrap(),
+            "tracked\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("new.txt")).unwrap(),
+            "untracked\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("committed.txt")).unwrap(),
+            "commit\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("staged.txt")).unwrap(),
+            "staged\n"
+        );
+        assert!(wt.status().unwrap().worktree.is_empty());
+        assert!(!fixture.child.exists());
+    }
+
+    #[test]
+    fn squash_merge_keeps_destination_changes_outside_its_commit() {
+        let fixture = inspection_fixture();
+        std::fs::write(fixture.child.join("committed.txt"), "source\n").unwrap();
+        git(&fixture.child, &["add", "committed.txt"]);
+        git(&fixture.child, &["commit", "-q", "-m", "source"]);
+        std::fs::write(fixture.root.join("base.txt"), "destination\n").unwrap();
+        std::fs::write(fixture.root.join("staged.txt"), "staged\n").unwrap();
+        git(&fixture.root, &["add", "staged.txt"]);
+        std::fs::write(fixture.root.join("untracked.txt"), "untracked\n").unwrap();
+
+        merge_fixture(&fixture, Some("combined"), false, false, false, false).unwrap_or_else(
+            |error| {
+                panic!(
+                    "{error:#}; root={}; child={}",
+                    git_head(&fixture.root),
+                    git_head(&fixture.child)
+                )
+            },
+        );
+
+        let wt = Workspace::new(fixture.project.clone(), "root".to_string())
+            .worktree()
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("committed.txt")).unwrap(),
+            "source\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("base.txt")).unwrap(),
+            "destination\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("staged.txt")).unwrap(),
+            "staged\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("untracked.txt")).unwrap(),
+            "untracked\n"
+        );
+        assert!(wt.status().unwrap().index.is_empty());
+        assert_eq!(
+            wt.tracked_paths(&wt.head().unwrap()).unwrap(),
+            vec!["base.txt", "committed.txt"]
+        );
+    }
+
+    #[test]
+    fn squash_merge_restores_conflicts_as_unstaged_markers() {
+        let fixture = inspection_fixture();
+        std::fs::write(fixture.child.join("base.txt"), "source\n").unwrap();
+        git(&fixture.child, &["add", "base.txt"]);
+        git(&fixture.child, &["commit", "-q", "-m", "source"]);
+        std::fs::write(fixture.root.join("base.txt"), "destination\n").unwrap();
+
+        let result = merge_fixture(&fixture, Some("combined"), false, false, false, true);
+
+        assert!(result.is_err());
+        let contents = std::fs::read_to_string(fixture.root.join("base.txt")).unwrap();
+        assert!(contents.contains("<<<<<<<"), "{contents}");
+        assert!(contents.contains("source"), "{contents}");
+        assert!(contents.contains("destination"), "{contents}");
+        let wt = Workspace::new(fixture.project.clone(), "root".to_string())
+            .worktree()
+            .unwrap();
+        assert!(wt.status().unwrap().index.is_empty());
+        assert!(fixture.child.exists());
+        assert!(
+            process::Command::new("git")
+                .arg("-C")
+                .arg(&fixture.root)
+                .args(["rev-parse", "refs/stash"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+
+    #[test]
+    fn squash_abort_restores_destination_changes_after_a_commit_conflict() {
+        let fixture = inspection_fixture();
+        std::fs::write(fixture.child.join("base.txt"), "source\n").unwrap();
+        git(&fixture.child, &["add", "base.txt"]);
+        git(&fixture.child, &["commit", "-q", "-m", "source"]);
+        std::fs::write(fixture.root.join("base.txt"), "destination\n").unwrap();
+        git(&fixture.root, &["add", "base.txt"]);
+        git(&fixture.root, &["commit", "-q", "-m", "destination"]);
+        std::fs::write(fixture.root.join("pending.txt"), "pending\n").unwrap();
+        let error = merge_fixture(&fixture, Some("combined"), false, false, false, false)
+            .expect_err("source commits must conflict");
+
+        let project = fixture.project.clone();
+        let root = Workspace::new(project.clone(), "root".to_string());
+        let wt = root.worktree().unwrap();
+        let lock = project.lock("test").unwrap();
+        let integration = project.metadata().read().unwrap().workspaces["root"]
+            .integration
+            .clone()
+            .unwrap_or_else(|| panic!("merge stopped before recovery state: {error:#}"));
+        assert!(integration.mode.starts_with("merge:stash:"));
+        finish_integration_recovery(&project, &root, &wt, &lock, &integration, false).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("base.txt")).unwrap(),
+            "destination\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("pending.txt")).unwrap(),
+            "pending\n"
+        );
+        assert!(
+            project.metadata().read().unwrap().workspaces["root"]
+                .integration
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn squash_merge_replays_staged_and_unstaged_changes_to_one_file() {
+        let fixture = inspection_fixture();
+        std::fs::write(fixture.child.join("base.txt"), "staged\n").unwrap();
+        git(&fixture.child, &["add", "base.txt"]);
+        std::fs::write(fixture.child.join("base.txt"), "unstaged\n").unwrap();
+
+        merge_fixture(&fixture, Some("combined"), true, true, false, false).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("base.txt")).unwrap(),
+            "unstaged\n"
+        );
+        let wt = Workspace::new(fixture.project.clone(), "root".to_string())
+            .worktree()
+            .unwrap();
+        assert!(wt.status().unwrap().index.is_empty());
+        assert!(wt.status().unwrap().worktree.is_empty());
+    }
+
+    #[test]
+    fn squash_merge_can_commit_only_untracked_files() {
+        let fixture = inspection_fixture();
+        let starting_head = git_head(&fixture.root);
+        std::fs::write(fixture.child.join("new.txt"), "untracked\n").unwrap();
+
+        merge_fixture(&fixture, Some("untracked"), false, false, true, false).unwrap();
+
+        assert_ne!(git_head(&fixture.root), starting_head);
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("new.txt")).unwrap(),
+            "untracked\n"
+        );
+        assert!(fixture.child.join("new.txt").exists());
+    }
+
+    #[test]
+    fn merge_staged_leaves_source_index_changes_unstaged_in_destination() {
+        let fixture = inspection_fixture();
+        std::fs::write(fixture.child.join("base.txt"), "staged\n").unwrap();
+        git(&fixture.child, &["add", "base.txt"]);
+        std::fs::write(fixture.child.join("base.txt"), "unstaged\n").unwrap();
+
+        merge_fixture(&fixture, None, true, false, false, false).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("base.txt")).unwrap(),
+            "staged\n"
+        );
+        let wt = Workspace::new(fixture.project.clone(), "root".to_string())
+            .worktree()
+            .unwrap();
+        assert!(wt.status().unwrap().index.is_empty());
+        assert!(
+            wt.status()
+                .unwrap()
+                .worktree
+                .iter()
+                .any(|(path, _)| path == std::path::Path::new("base.txt"))
+        );
+    }
+
+    #[test]
+    fn merge_unstaged_does_not_copy_untracked_files() {
+        let fixture = inspection_fixture();
+        std::fs::write(fixture.child.join("base.txt"), "tracked\n").unwrap();
+        std::fs::write(fixture.child.join("new.txt"), "untracked\n").unwrap();
+
+        merge_fixture(&fixture, None, false, true, false, false).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("base.txt")).unwrap(),
+            "tracked\n"
+        );
+        assert!(!fixture.root.join("new.txt").exists());
+        let status = Workspace::new(fixture.project.clone(), "root".to_string())
+            .worktree()
+            .unwrap()
+            .status()
+            .unwrap();
+        assert!(status.index.is_empty());
+        assert!(
+            status
+                .worktree
+                .iter()
+                .any(|(path, _)| path == std::path::Path::new("base.txt"))
+        );
+    }
+
+    #[test]
+    fn merge_remove_rejects_unselected_source_changes_before_committing() {
+        let fixture = inspection_fixture();
+        let starting_head = git_head(&fixture.root);
+        std::fs::write(fixture.child.join("new.txt"), "untracked\n").unwrap();
+
+        assert!(merge_fixture(&fixture, Some("combined"), false, true, false, true).is_err());
+
+        assert_eq!(git_head(&fixture.root), starting_head);
+        assert!(fixture.child.join("new.txt").exists());
+    }
+
+    #[test]
     fn interactive_merge_includes_unstaged_only_changes() {
         if std::env::var_os("SUBSPACE_UNSTAGED_MERGE_TEST").is_none() {
             let home = tempfile::tempdir().unwrap();
@@ -7172,7 +7709,9 @@ mod tests {
                 source: Some("child".to_string()),
                 squash: None,
                 all: false,
+                staged: false,
                 unstaged: true,
+                untracked: false,
                 remove: false,
                 delete_branch: false,
                 resume: false,
@@ -7193,7 +7732,9 @@ mod tests {
             "child",
             None,
             false,
+            false,
             true,
+            false,
             false,
             false,
         )
@@ -7273,7 +7814,9 @@ mod tests {
                 source: Some("child".to_string()),
                 squash: None,
                 all: false,
+                staged: false,
                 unstaged: false,
+                untracked: false,
                 remove: false,
                 delete_branch: false,
                 resume: false,
@@ -7293,6 +7836,8 @@ mod tests {
             &mut out,
             "child",
             None,
+            false,
+            false,
             false,
             false,
             false,
@@ -7370,7 +7915,9 @@ mod tests {
                 source: Some("root".to_string()),
                 squash: Some("squashed".to_string()),
                 all: true,
+                staged: false,
                 unstaged: false,
+                untracked: false,
                 remove: false,
                 delete_branch: false,
                 resume: false,
@@ -7391,6 +7938,8 @@ mod tests {
             "root",
             Some("squashed"),
             true,
+            false,
+            false,
             false,
             false,
             false,
@@ -7470,7 +8019,9 @@ mod tests {
                 source: Some("root".to_string()),
                 squash: None,
                 all: true,
+                staged: false,
                 unstaged: false,
+                untracked: false,
                 remove: false,
                 delete_branch: false,
                 resume: false,
@@ -7492,6 +8043,8 @@ mod tests {
                 "root",
                 None,
                 true,
+                false,
+                false,
                 false,
                 false,
                 false
@@ -7591,7 +8144,9 @@ mod tests {
                 source: Some("child".to_string()),
                 squash: None,
                 all: true,
+                staged: false,
                 unstaged: true,
+                untracked: true,
                 remove: false,
                 delete_branch: false,
                 resume: false,
@@ -7604,8 +8159,9 @@ mod tests {
         assert!(value["plan"].get("token").is_none());
         assert_eq!(value["plan"]["dropped_commits"], json!([]));
         assert_eq!(value["plan"]["overlap_paths"], json!([]));
+        assert_eq!(value["plan"]["requested_unstaged_paths"], json!([]));
         assert_eq!(
-            value["plan"]["requested_unstaged_paths"],
+            value["plan"]["requested_untracked_paths"],
             json!(["dirty.txt"])
         );
     }
@@ -7636,7 +8192,7 @@ mod tests {
     }
 
     #[test]
-    fn integration_preview_reports_staged_and_unstaged_merge_paths() {
+    fn integration_preview_reports_staged_and_untracked_merge_paths() {
         let fixture = inspection_fixture();
         std::fs::write(fixture.child.join("staged.txt"), "staged\n").unwrap();
         git(&fixture.child, &["add", "staged.txt"]);
@@ -7648,7 +8204,9 @@ mod tests {
                 source: Some("child".to_string()),
                 squash: None,
                 all: true,
-                unstaged: true,
+                staged: true,
+                unstaged: false,
+                untracked: true,
                 remove: false,
                 delete_branch: false,
                 resume: false,
@@ -7656,8 +8214,13 @@ mod tests {
             },
         );
         assert_eq!(
-            value["plan"]["requested_unstaged_paths"],
-            json!(["dirty.txt", "staged.txt"])
+            value["plan"]["requested_staged_paths"],
+            json!(["staged.txt"])
+        );
+        assert_eq!(value["plan"]["requested_unstaged_paths"], json!([]));
+        assert_eq!(
+            value["plan"]["requested_untracked_paths"],
+            json!(["dirty.txt"])
         );
     }
 
@@ -7677,7 +8240,9 @@ mod tests {
                 source: Some("child".to_string()),
                 squash: None,
                 all: true,
+                staged: false,
                 unstaged: false,
+                untracked: false,
                 remove: false,
                 delete_branch: false,
                 resume: false,
@@ -7706,7 +8271,9 @@ mod tests {
                 source: Some("child".to_string()),
                 squash: None,
                 all: true,
+                staged: false,
                 unstaged: false,
+                untracked: true,
                 remove: false,
                 delete_branch: false,
                 resume: false,
@@ -7718,6 +8285,10 @@ mod tests {
             json!(["collision.txt"])
         );
         assert_eq!(value["plan"]["requested_unstaged_paths"], json!([]));
+        assert_eq!(
+            value["plan"]["requested_untracked_paths"],
+            json!(["collision.txt"])
+        );
     }
 
     #[test]
@@ -7969,7 +8540,9 @@ mod tests {
                 source: Some("child".to_string()),
                 squash: None,
                 all: true,
+                staged: false,
                 unstaged: true,
+                untracked: true,
                 remove: false,
                 delete_branch: false,
                 resume: false,
@@ -8064,7 +8637,9 @@ mod tests {
                     "mergeSource",
                     "squash",
                     "all",
+                    "staged",
                     "unstaged",
+                    "untracked",
                     "remove",
                     "deleteBranch"
                 ])
