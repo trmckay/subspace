@@ -211,7 +211,9 @@ const DIR = Type.String({
 });
 const SET = Type.Optional(Type.String({ minLength: 1, description: "Value to set." }));
 const UNSET = Type.Optional(Type.Boolean({ description: "Clear the setting." }));
-const UNSTAGED = Type.Optional(Type.Boolean({ description: "Carry unstaged and untracked files along." }));
+const STAGED = Type.Optional(Type.Boolean({ description: "Carry staged changes." }));
+const UNSTAGED = Type.Optional(Type.Boolean({ description: "Carry unstaged changes." }));
+const UNTRACKED = Type.Optional(Type.Boolean({ description: "Carry untracked files." }));
 const ALL = Type.Optional(
 	Type.Boolean({
 		description:
@@ -224,7 +226,9 @@ const NEW_WORKSPACE_FIELDS = {
 	ref: Type.Optional(Type.String({ description: "Start point: a git ref or @sigil." })),
 	branch: Type.Optional(Type.String({ description: "New branch name." })),
 	detach: Type.Optional(Type.Boolean({ description: "Check out the start point with a detached HEAD." })),
+	staged: STAGED,
 	unstaged: UNSTAGED,
+	untracked: UNTRACKED,
 };
 
 // Every action of the tool and its fields.
@@ -322,7 +326,9 @@ export const ACTIONS = {
 			mergeSource: Type.String({ description: "Source workspace name or @sigil." }),
 			squash: Type.Optional(Type.String({ description: "Commit message for a squash merge." })),
 			all: ALL,
+			staged: STAGED,
 			unstaged: UNSTAGED,
+			untracked: UNTRACKED,
 			remove: Type.Optional(Type.Boolean({ description: "Remove the source workspace after the merge." })),
 			deleteBranch: Type.Optional(Type.Boolean({ description: "Delete the source branch with the workspace." })),
 		},
@@ -332,7 +338,9 @@ export const ACTIONS = {
 			mergeSource: Type.String({ description: "Source workspace name or @sigil." }),
 			squash: Type.Optional(Type.String({ description: "Commit message for a squash merge." })),
 			all: ALL,
+			staged: STAGED,
 			unstaged: UNSTAGED,
+			untracked: UNTRACKED,
 			remove: Type.Optional(Type.Boolean({ description: "Remove the source workspace after the merge." })),
 			deleteBranch: Type.Optional(Type.Boolean({ description: "Delete the source branch with the workspace." })),
 		},

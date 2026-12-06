@@ -792,6 +792,89 @@ impl Worktree {
         git_run_capture(&self.path, ["merge", "--squash", &sha])
     }
 
+    /// Stages all tracked and untracked changes in this worktree.
+    pub fn stage_all_captured(&self, _lock: &ProjectLock) -> Result<CapturedGit> {
+        git_run_capture(&self.path, ["add", "--all"])
+    }
+
+    /// Saves destination changes, including untracked files, before a squash merge.
+    pub fn stash_destination(&self, _lock: &ProjectLock) -> Result<Option<String>> {
+        let status = self.status()?;
+        if status.index.is_empty() && status.worktree.is_empty() {
+            return Ok(None);
+        }
+        let run = git_run_capture(
+            &self.path,
+            [
+                "stash",
+                "push",
+                "--include-untracked",
+                "-m",
+                "subspace merge destination",
+            ],
+        )?;
+        if !run.status.success() {
+            return Err(crate::error::Error::Command(
+                "could not save destination changes".into(),
+            ));
+        }
+        let output = git_command()
+            .arg("-C")
+            .arg(&self.path)
+            .args(["rev-parse", "refs/stash"])
+            .output()?;
+        if !output.status.success() {
+            return Err(crate::error::Error::Command(
+                "could not identify saved destination changes".into(),
+            ));
+        }
+        Ok(Some(
+            String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        ))
+    }
+
+    /// Restores saved destination changes without staging them.
+    pub fn apply_destination_stash(&self, _lock: &ProjectLock, sha: &str) -> Result<CapturedGit> {
+        git_run_capture(&self.path, ["stash", "apply", sha])
+    }
+
+    /// Removes the saved stash only when it is still the newest stash.
+    pub fn drop_destination_stash(&self, _lock: &ProjectLock, sha: &str) -> Result<()> {
+        let output = git_command()
+            .arg("-C")
+            .arg(&self.path)
+            .args(["rev-parse", "refs/stash"])
+            .output()?;
+        if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != sha {
+            return Err(crate::error::Error::Command(format!(
+                "saved destination changes remain in stash {sha}"
+            )));
+        }
+        git_run(&self.path, ["stash", "drop", "stash@{0}"])
+    }
+
+    /// Moves all staged changes into the working tree.
+    pub fn unstage_all(&self, _lock: &ProjectLock) -> Result<()> {
+        git_run(&self.path, ["reset", "--mixed", "-q", "HEAD"])
+    }
+
+    /// Discards transferred changes after the destination has them.
+    pub fn discard_working_tree(
+        &self,
+        _lock: &ProjectLock,
+        staged: bool,
+        unstaged: bool,
+        untracked: bool,
+    ) -> Result<()> {
+        if staged || unstaged {
+            git_run(&self.path, ["reset", "--hard", "HEAD"])?;
+        }
+        if untracked {
+            git_run(&self.path, ["clean", "-fd"])?;
+        }
+        Ok(())
+    }
+
     /// Creates a commit with the given message.
     pub fn create_commit(
         &self,
@@ -819,14 +902,14 @@ impl Worktree {
         Ok(commit.summary()?.unwrap_or("").to_string())
     }
 
-    /// Runs `git diff --binary` against a base revision and returns the patch.
-    pub fn generate_binary_diff(&self, base: &impl Revision) -> Result<BinaryPatch> {
-        let output = git_command()
-            .arg("-C")
-            .arg(&self.path)
-            .args(["diff", "--binary"])
-            .arg(base.sha())
-            .output()?;
+    /// Returns a binary patch of staged or unstaged changes.
+    pub fn generate_binary_diff(&self, staged: bool) -> Result<BinaryPatch> {
+        let mut command = git_command();
+        command.arg("-C").arg(&self.path).args(["diff", "--binary"]);
+        if staged {
+            command.arg("--cached");
+        }
+        let output = command.output()?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(crate::error::Error::Command(stderr.trim().to_string()));
@@ -959,18 +1042,35 @@ impl Worktree {
         Ok(Some(UpstreamStatus { ahead, behind }))
     }
 
-    /// Merges unstaged changes and untracked files from this worktree into `dest`, with a three-way
-    /// merge fallback.
-    pub fn merge_working_tree(&self, lock: &ProjectLock, dest: &Worktree) -> Result<()> {
-        let untracked = self.list_untracked_files()?;
-        self.validate_untracked_destinations(dest, &untracked)?;
+    /// Merges requested staged, unstaged, and untracked changes into `dest`.
+    pub fn merge_working_tree(
+        &self,
+        lock: &ProjectLock,
+        dest: &Worktree,
+        staged: bool,
+        unstaged: bool,
+        untracked: bool,
+    ) -> Result<()> {
+        let files = if untracked {
+            self.list_untracked_files()?
+        } else {
+            Vec::new()
+        };
+        self.validate_untracked_destinations(dest, &files)?;
 
-        let head = self.head()?;
-        let patch = self.generate_binary_diff(&head)?;
-        if !patch.is_empty() {
-            dest.apply_three_way_patch(lock, &patch)?;
+        if staged {
+            let patch = self.generate_binary_diff(true)?;
+            if !patch.is_empty() {
+                dest.apply_three_way_patch(lock, &patch)?;
+            }
         }
-        self.copy_untracked(dest, &untracked)
+        if unstaged {
+            let patch = self.generate_binary_diff(false)?;
+            if !patch.is_empty() {
+                dest.apply_three_way_patch(lock, &patch)?;
+            }
+        }
+        self.copy_untracked(dest, &files)
     }
 
     fn validate_untracked_destinations(
@@ -1538,6 +1638,46 @@ mod tests {
     }
 
     #[test]
+    fn merge_working_tree_copies_only_selected_changes() {
+        let (_dir, source, destination, project) = merge_worktrees();
+        std::fs::write(source.path().join("staged.txt"), "staged\n").unwrap();
+        git(source.path(), &["add", "staged.txt"]);
+        std::fs::write(source.path().join("file.txt"), "unstaged\n").unwrap();
+        std::fs::write(source.path().join("new.txt"), "untracked\n").unwrap();
+        let lock = project.lock("test").unwrap();
+
+        source
+            .merge_working_tree(&lock, &destination, true, false, false)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(destination.path().join("staged.txt")).unwrap(),
+            "staged\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(destination.path().join("file.txt")).unwrap(),
+            "initial\n"
+        );
+        assert!(!destination.path().join("new.txt").exists());
+
+        source
+            .merge_working_tree(&lock, &destination, false, true, false)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(destination.path().join("file.txt")).unwrap(),
+            "unstaged\n"
+        );
+        assert!(!destination.path().join("new.txt").exists());
+
+        source
+            .merge_working_tree(&lock, &destination, false, false, true)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(destination.path().join("new.txt")).unwrap(),
+            "untracked\n"
+        );
+    }
+
+    #[test]
     fn merge_working_tree_rejects_existing_untracked_files_before_applying_a_patch() {
         let (_dir, source, destination, project) = merge_worktrees();
         std::fs::write(source.path().join("file.txt"), "source change\n").unwrap();
@@ -1545,7 +1685,11 @@ mod tests {
         std::fs::write(destination.path().join("copy.txt"), "destination copy\n").unwrap();
         let lock = project.lock("test").unwrap();
 
-        assert!(source.merge_working_tree(&lock, &destination).is_err());
+        assert!(
+            source
+                .merge_working_tree(&lock, &destination, false, true, true)
+                .is_err()
+        );
 
         assert_eq!(
             std::fs::read_to_string(destination.path().join("file.txt")).unwrap(),
@@ -1568,7 +1712,11 @@ mod tests {
         std::os::unix::fs::symlink("protected.txt", destination.path().join("copy.txt")).unwrap();
         let lock = project.lock("test").unwrap();
 
-        assert!(source.merge_working_tree(&lock, &destination).is_err());
+        assert!(
+            source
+                .merge_working_tree(&lock, &destination, false, true, true)
+                .is_err()
+        );
 
         assert!(
             std::fs::symlink_metadata(destination.path().join("copy.txt"))
@@ -1600,7 +1748,11 @@ mod tests {
         std::os::unix::fs::symlink(&outside, destination.path().join("nested/child")).unwrap();
         let lock = project.lock("test").unwrap();
 
-        assert!(source.merge_working_tree(&lock, &destination).is_err());
+        assert!(
+            source
+                .merge_working_tree(&lock, &destination, false, true, true)
+                .is_err()
+        );
         assert!(!outside.join("copy.txt").exists());
         assert_eq!(
             std::fs::read_to_string(destination.path().join("file.txt")).unwrap(),
@@ -1618,7 +1770,11 @@ mod tests {
         std::fs::write(destination.path().join("nested"), "destination file\n").unwrap();
         let lock = project.lock("test").unwrap();
 
-        assert!(source.merge_working_tree(&lock, &destination).is_err());
+        assert!(
+            source
+                .merge_working_tree(&lock, &destination, false, true, true)
+                .is_err()
+        );
 
         assert_eq!(
             std::fs::read_to_string(destination.path().join("nested")).unwrap(),
@@ -1688,7 +1844,9 @@ mod tests {
         std::fs::write(source.path().join("nested/copy.txt"), "nested copy\n").unwrap();
         let lock = project.lock("test").unwrap();
 
-        source.merge_working_tree(&lock, &destination).unwrap();
+        source
+            .merge_working_tree(&lock, &destination, false, false, true)
+            .unwrap();
 
         assert_eq!(
             std::fs::read_to_string(destination.path().join("copy.txt")).unwrap(),

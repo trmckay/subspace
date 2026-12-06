@@ -158,14 +158,18 @@ function _subspace() {
                         '--parent-of[insert new workspace as parent of CHILD]:child:_subspace_names' \
                         '--branch[new branch name]:branch:' \
                         '--detach[check out a detached HEAD]' \
-                        '--unstaged[carry unstaged changes and untracked files from parent workspace]' ;;
+                        '--staged[carry staged changes from parent workspace]' \
+                        '--unstaged[carry unstaged changes from parent workspace]' \
+                        '--untracked[carry untracked files from parent workspace]' ;;
                 branch | clone)
                     _arguments \
                         '1:name:' \
                         '2:ref:_subspace_refs' \
                         '--branch[new branch name]:branch:' \
                         '--detach[check out a detached HEAD]' \
-                        '--unstaged[carry unstaged changes and untracked files from current workspace]' ;;
+                        '--staged[carry staged changes from current workspace]' \
+                        '--unstaged[carry unstaged changes from current workspace]' \
+                        '--untracked[carry untracked files from current workspace]' ;;
                 project)
                     _arguments -C \
                         '1:action:(remove rename move list clone init current)' \
@@ -269,7 +273,9 @@ function _subspace() {
                         '1:source workspace:_subspace_names' \
                         '(-m --squash)'{-m,--squash}'[squash selected commits with this commit message]:message:' \
                         '--all[replay all source commits since the common ancestor]' \
-                        '--unstaged[also bring unstaged changes and untracked files]' \
+                        '--staged[also bring staged changes]' \
+                        '--unstaged[also bring unstaged changes]' \
+                        '--untracked[also bring untracked files]' \
                         '--remove[remove the source workspace after a successful merge]' \
                         '--delete-branch[delete the source branch with the source workspace]' \
                         '--continue[continue a stopped merge]' \

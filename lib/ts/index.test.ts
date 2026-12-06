@@ -143,6 +143,19 @@ test("merge modes pass the full-range flag to the CLI", () => {
 	}
 });
 
+test("merge and workspace creation select each source change type separately", () => {
+	for (const action of ["merge", "mergePreview", "add", "branch", "clone"] as const) {
+		const required = action === "merge" || action === "mergePreview" ? { mergeSource: "work" } : { name: "work" };
+		const base = { action, ...required };
+		for (const flag of ["staged", "unstaged", "untracked"] as const) {
+			const selected = actionArgs({ ...base, [flag]: true });
+			for (const option of ["staged", "unstaged", "untracked"] as const) {
+				assert.equal(selected.includes(`--${option}`), option === flag);
+			}
+		}
+	}
+});
+
 test("remove passes the force flag only when requested", () => {
 	assert.equal(actionArgs({ action: "remove", target: "work" }).includes("--force"), false);
 	assert.equal(actionArgs({ action: "remove", target: "work", force: true }).includes("--force"), true);
