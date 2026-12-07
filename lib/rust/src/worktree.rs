@@ -895,6 +895,11 @@ impl Worktree {
         git_run_capture(&self.path, ["commit", "-m", message])
     }
 
+    /// Creates a commit with Git's editor and captures stdout.
+    pub fn edit_commit_captured(&self, _lock: &ProjectLock) -> Result<CapturedGit> {
+        git_run_capture(&self.path, ["commit"])
+    }
+
     /// Returns the summary (first line) of a commit.
     pub fn get_commit_summary(&self, revision: &impl Revision) -> Result<String> {
         let oid = git2::Oid::from_str(&revision.sha())?;

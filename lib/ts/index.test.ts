@@ -143,6 +143,17 @@ test("merge modes pass the full-range flag to the CLI", () => {
 	}
 });
 
+test("a squash message uses the squash and message flags", () => {
+	for (const action of ["merge", "mergePreview"] as const) {
+		const edit = actionArgs({ action, mergeSource: "work", squash: true });
+		assert.equal(edit.includes("--squash"), true);
+		assert.equal(edit.includes("--message"), false);
+		const message = actionArgs({ action, mergeSource: "work", squash: true, message: "combined" });
+		assert.equal(message.includes("--squash"), true);
+		assert.equal(message[message.indexOf("--message") + 1], "combined");
+	}
+});
+
 test("merge and workspace creation select each source change type separately", () => {
 	for (const action of ["merge", "mergePreview", "add", "branch", "clone"] as const) {
 		const required = action === "merge" || action === "mergePreview" ? { mergeSource: "work" } : { name: "work" };

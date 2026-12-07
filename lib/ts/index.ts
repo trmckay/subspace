@@ -101,8 +101,8 @@ function actionConstraints(action: ActionName): readonly string[] {
 		add: ["parent-or-parentOf", "parentOf-excludes-ref", "branch-excludes-detach"],
 		branch: ["branch-excludes-detach"],
 		clone: ["branch-excludes-detach"],
-		merge: ["deleteBranch-requires-remove"],
-		mergePreview: ["deleteBranch-requires-remove"],
+		merge: ["deleteBranch-requires-remove", "message-requires-squash"],
+		mergePreview: ["deleteBranch-requires-remove", "message-requires-squash"],
 	};
 	return constraints[action] ?? [];
 }
@@ -384,7 +384,8 @@ export const ACTIONS = {
 		(p) => [
 			"merge",
 			...pos(p.mergeSource),
-			...opt("--squash", p.squash),
+			...flag("--squash", p.squash),
+			...opt("--message", p.message),
 			...flag("--all", p.all),
 			...flag("--staged", p.staged),
 			...flag("--unstaged", p.unstaged),
@@ -393,7 +394,7 @@ export const ACTIONS = {
 			...flag("--delete-branch", p.deleteBranch),
 			"--preview",
 		],
-		["mergeSource", "squash", "all", "staged", "unstaged", "untracked", "remove", "deleteBranch"],
+		["mergeSource", "squash", "message", "all", "staged", "unstaged", "untracked", "remove", "deleteBranch"],
 		["mergeSource"],
 		"object",
 		["plan"],
@@ -404,7 +405,8 @@ export const ACTIONS = {
 		(p) => [
 			"merge",
 			...pos(p.mergeSource),
-			...opt("--squash", p.squash),
+			...flag("--squash", p.squash),
+			...opt("--message", p.message),
 			...flag("--all", p.all),
 			...flag("--staged", p.staged),
 			...flag("--unstaged", p.unstaged),
@@ -412,7 +414,7 @@ export const ACTIONS = {
 			...flag("--remove", p.remove),
 			...flag("--delete-branch", p.deleteBranch),
 		],
-		["mergeSource", "squash", "all", "staged", "unstaged", "untracked", "remove", "deleteBranch"],
+		["mergeSource", "squash", "message", "all", "staged", "unstaged", "untracked", "remove", "deleteBranch"],
 		["mergeSource"],
 		"object",
 		["project", "workspace", "source", "squash", "commits"],

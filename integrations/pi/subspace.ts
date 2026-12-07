@@ -324,7 +324,7 @@ export const ACTIONS = {
 	mergePreview: {
 		fields: {
 			mergeSource: Type.String({ description: "Source workspace name or @sigil." }),
-			squash: Type.Optional(Type.String({ description: "Commit message for a squash merge." })),
+			squash: Type.Optional(Type.String({ minLength: 1, description: "Commit message for a squash merge." })),
 			all: ALL,
 			staged: STAGED,
 			unstaged: UNSTAGED,
@@ -336,7 +336,7 @@ export const ACTIONS = {
 	merge: {
 		fields: {
 			mergeSource: Type.String({ description: "Source workspace name or @sigil." }),
-			squash: Type.Optional(Type.String({ description: "Commit message for a squash merge." })),
+			squash: Type.Optional(Type.String({ minLength: 1, description: "Commit message for a squash merge." })),
 			all: ALL,
 			staged: STAGED,
 			unstaged: UNSTAGED,
@@ -546,7 +546,11 @@ export default function (pi: ExtensionAPI, dependencies: Dependencies = {}): voi
 			try {
 				const binding = dependencies.subspaceToolBinding ?? { ACTION_NAMES, runAction };
 				if (!binding.ACTION_NAMES.includes(call.action)) throw new Error(`The binding has no ${call.action} action.`);
-				run = await binding.runAction(call, { exec: options.exec, cwd: ctx.cwd, ...(signal ? { signal } : {}) });
+				const bindingCall =
+					(call.action === "merge" || call.action === "mergePreview") && typeof call.squash === "string"
+						? { ...call, squash: true, message: call.squash }
+						: call;
+				run = await binding.runAction(bindingCall, { exec: options.exec, cwd: ctx.cwd, ...(signal ? { signal } : {}) });
 			} catch (error) {
 				const value = record(error);
 				run = {
