@@ -223,8 +223,18 @@ const ALL = Type.Optional(
 
 const NEW_WORKSPACE_FIELDS = {
 	name: NAME,
-	ref: Type.Optional(Type.String({ description: "Start point: a git ref or @sigil." })),
-	branch: Type.Optional(Type.String({ description: "New branch name." })),
+	ref: Type.Optional(
+		Type.String({
+			description:
+				"Git start point for the new workspace: a ref or @sigil. It does not set the workspace parent. Defaults to the scoped workspace HEAD, except with parentOf.",
+		}),
+	),
+	branch: Type.Optional(
+		Type.String({
+			description:
+				"Git branch to check out or create for the new workspace. It does not set the workspace parent. Without it, Subspace derives a name or uses the local branch named by ref.",
+		}),
+	),
 	detach: Type.Optional(Type.Boolean({ description: "Check out the start point with a detached HEAD." })),
 	staged: STAGED,
 	unstaged: UNSTAGED,
@@ -294,8 +304,18 @@ export const ACTIONS = {
 	add: {
 		fields: {
 			...NEW_WORKSPACE_FIELDS,
-			parent: Type.Optional(Type.String({ description: "Parent workspace name or @sigil." })),
-			parentOf: Type.Optional(Type.String({ description: "Insert the new workspace as the parent of this one." })),
+			parent: Type.Optional(
+				Type.String({
+					description:
+						"Workspace name or @sigil to make the new workspace a child of. Without parent or parentOf, add creates a root workspace, even when scoped to a workspace.",
+				}),
+			),
+			parentOf: Type.Optional(
+				Type.String({
+					description:
+						"Existing child workspace to insert the new workspace above. The new workspace takes that child's former parent. Do not pass parent or ref with parentOf.",
+				}),
+			),
 		},
 	},
 	branch: {
@@ -525,6 +545,7 @@ export default function (pi: ExtensionAPI, dependencies: Dependencies = {}): voi
 			"Pass only fields whose description names the selected action. Required fields are marked (required).",
 			"For diff and log, pass both from and to. Both compare from their merge base.",
 			"Bad call: compare with output or paths. Compare accepts only other.",
+			"For add, pass parent to create a child. Without parent or parentOf, add creates a root workspace. ref selects its Git start point. branch selects its Git branch. Neither sets its parent.",
 		],
 		parameters: actionParams(Object.keys(ACTIONS) as ActionName[]),
 		executionMode: "sequential",
@@ -546,11 +567,29 @@ export default function (pi: ExtensionAPI, dependencies: Dependencies = {}): voi
 			try {
 				const binding = dependencies.subspaceToolBinding ?? { ACTION_NAMES, runAction };
 				if (!binding.ACTION_NAMES.includes(call.action)) throw new Error(`The binding has no ${call.action} action.`);
-				const bindingCall =
-					(call.action === "merge" || call.action === "mergePreview") && typeof call.squash === "string"
-						? { ...call, squash: true, message: call.squash }
-						: call;
-				run = await binding.runAction(bindingCall, { exec: options.exec, cwd: ctx.cwd, ...(signal ? { signal } : {}) });
+				const selected =
+					call.action !== "path" && typeof call.project === "string" && typeof call.workspace === "string"
+						? await binding.runAction(
+								{ action: "path", project: call.project, workspace: call.workspace },
+								{ exec: options.exec, cwd: ctx.cwd, ...(signal ? { signal } : {}) },
+							)
+						: undefined;
+				if (selected?.error) {
+					run = { ...selected, action: call.action };
+				} else {
+					const cwd = selected ? stringField(record(selected.result) ?? {}, "path") : ctx.cwd;
+					if (!cwd) throw new Error("The selected workspace has no path.");
+					const bindingCall =
+						(call.action === "merge" || call.action === "mergePreview") && typeof call.squash === "string"
+							? { ...call, squash: true, message: call.squash }
+							: call;
+					const result = await binding.runAction(bindingCall, {
+						exec: options.exec,
+						cwd,
+						...(signal ? { signal } : {}),
+					});
+					run = { ...result, action: call.action };
+				}
 			} catch (error) {
 				const value = record(error);
 				run = {
