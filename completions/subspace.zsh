@@ -271,7 +271,8 @@ function _subspace() {
                 merge)
                     _arguments \
                         '1:source workspace:_subspace_names' \
-                        '(-m --squash)'{-m,--squash}'[squash selected commits with this commit message]:message:' \
+                        '--squash[squash selected changes into one commit]' \
+                        '(-m --message)'{-m,--message}'[commit message for a squash merge]:message:' \
                         '--all[replay all source commits since the common ancestor]' \
                         '--staged[also bring staged changes]' \
                         '--unstaged[also bring unstaged changes]' \

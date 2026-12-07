@@ -14,7 +14,7 @@ use subspace::{
     error::Error,
     git::GitFileStatus,
     hook::{Fields, HookRunner, Kind as HookKind, Phase, Stdout as HookStdout, run_post_hooks},
-    metadata::{IntegrationState, ParentEdge, ProjectMeta, WorkspaceMeta},
+    metadata::{IntegrationState, ParentEdge, ProjectMeta, SquashMode, WorkspaceMeta},
     paths,
     project::{
         Project, ProjectLock, create_project, move_target_path, rename_target_path,
@@ -297,9 +297,12 @@ enum Cmd {
         /// Source workspace name or @sigil.
         #[arg(required_unless_present = "recovery", conflicts_with = "recovery")]
         source: Option<String>,
-        /// Squash the selected commits with this commit message.
-        #[arg(short = 'm', long, conflicts_with = "recovery")]
-        squash: Option<String>,
+        /// Squash the selected commits into one commit.
+        #[arg(long, conflicts_with = "recovery")]
+        squash: bool,
+        /// Use this commit message instead of Git's editor.
+        #[arg(short = 'm', long, requires = "squash", conflicts_with = "recovery")]
+        message: Option<String>,
         /// Replay every source commit since the common ancestor with the destination.
         #[arg(long, conflicts_with = "recovery")]
         all: bool,
@@ -1204,7 +1207,7 @@ fn integration_preview_in_context(
                 } => serde_json::json!({
                     "kind":"integration", "operation":"merge", "all":all, "source":ctx.resolve_target(state, source.as_deref().ok_or_else(|| anyhow::anyhow!("merge source required"))?, TargetScope::SameProject)?.name(), "destination":ws.name(),
                     "source_path":ctx.resolve_target(state, source.as_deref().ok_or_else(|| anyhow::anyhow!("merge source required"))?, TargetScope::SameProject)?.path(), "destination_path":ws.path(),
-                    "squash":squash.is_some(), "staged":staged, "unstaged":unstaged, "untracked":untracked, "remove":remove, "delete_branch":delete_branch,
+                    "squash":squash, "staged":staged, "unstaged":unstaged, "untracked":untracked, "remove":remove, "delete_branch":delete_branch,
                     "applied_commits":applied.clone(), "dropped_commits":dropped.clone(), "changed_paths":changed.clone(), "overlap_paths":overlap.clone(),
                     "requested_staged_paths":requested_staged.clone(), "requested_unstaged_paths":requested.clone(), "requested_untracked_paths":requested_untracked.clone(), "untracked_collisions":collisions.clone()
                 }),
@@ -1270,6 +1273,7 @@ fn machine_action_fields(name: &str) -> &'static [&'static str] {
         "mergePreview" | "merge" => &[
             "mergeSource",
             "squash",
+            "message",
             "all",
             "staged",
             "unstaged",
@@ -1312,7 +1316,7 @@ fn machine_action_constraints(name: &str) -> &'static [&'static str] {
             "branch-excludes-detach",
         ],
         "branch" | "clone" => &["branch-excludes-detach"],
-        "merge" | "mergePreview" => &["deleteBranch-requires-remove"],
+        "merge" | "mergePreview" => &["deleteBranch-requires-remove", "message-requires-squash"],
         _ => &[],
     }
 }
@@ -1536,6 +1540,7 @@ fn run(cli: &Cli, out: &mut output::Stdio) -> Result<()> {
         Cmd::Merge {
             source,
             squash,
+            message,
             all,
             staged,
             unstaged,
@@ -1552,7 +1557,11 @@ fn run(cli: &Cli, out: &mut output::Stdio) -> Result<()> {
             source
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("merge source required"))?,
-            squash.as_deref(),
+            squash.then(|| {
+                message
+                    .as_ref()
+                    .map_or(SquashMode::Edit, |text| SquashMode::Message(text.clone()))
+            }),
             *all,
             *staged,
             *unstaged,
@@ -4190,7 +4199,7 @@ fn cmd_merge(
     settings: ClientSettings,
     out: &mut output::Stdio,
     source: &str,
-    squash: Option<&str>,
+    squash: Option<SquashMode>,
     all: bool,
     staged: bool,
     unstaged: bool,
@@ -4198,6 +4207,9 @@ fn cmd_merge(
     remove: bool,
     delete_branch: bool,
 ) -> Result<()> {
+    if matches!(squash.as_ref(), Some(SquashMode::Edit)) && !settings.interactive {
+        bail!("--squash requires -m in noninteractive mode");
+    }
     cmd_merge_in_context(
         state,
         cli,
@@ -4225,7 +4237,7 @@ fn cmd_merge_in_context(
     out: &mut output::Stdio,
     ctx: Context,
     source: &str,
-    squash: Option<&str>,
+    squash: Option<SquashMode>,
     all: bool,
     staged: bool,
     unstaged: bool,
@@ -4354,20 +4366,20 @@ fn cmd_merge_in_context(
         if let Some(entry) = metadata.workspaces.get_mut(dest_ws.name()) {
             entry.integration = Some(IntegrationState {
                 original_base,
-                target: squash.map(|_| subspace::metadata::ParentEdge {
+                target: squash.as_ref().map(|_| subspace::metadata::ParentEdge {
                     name: dest_ws.name().to_string(),
                     base: base_head.commit(),
                 }),
                 mode: destination_stash
                     .as_ref()
                     .map_or_else(|| "merge".to_string(), |sha| format!("merge:stash:{sha}")),
-                squash_message: squash.map(str::to_string),
+                squash: squash.clone(),
             });
         }
         Ok(())
     })?;
 
-    match squash {
+    match squash.as_ref() {
         None => {
             if !commits.is_empty() {
                 if out.json() {
@@ -4420,12 +4432,18 @@ fn cmd_merge_in_context(
                 restored?;
                 bail!("nothing to merge");
             }
-            let run = dest_wt.create_commit_captured(&lock, message)?;
-            for line in run.stdout.lines() {
-                out.note(line);
-            }
-            if !run.status.success() {
-                bail!("git exited with status {}", exit_code(&run.status));
+            let status = match message {
+                SquashMode::Edit => dest_wt.edit_commit(&lock)?,
+                SquashMode::Message(message) => {
+                    let run = dest_wt.create_commit_captured(&lock, message)?;
+                    for line in run.stdout.lines() {
+                        out.note(line);
+                    }
+                    run.status
+                }
+            };
+            if !status.success() {
+                bail!("git exited with status {}", exit_code(&status));
             }
         }
     }
@@ -4615,12 +4633,12 @@ fn complete_rebase_recovery(
 fn complete_merge_recovery(
     worktree: &Worktree,
     lock: &ProjectLock,
-    squash_message: Option<&str>,
+    squash: Option<&SquashMode>,
     starting_head: Option<&Sha>,
     continue_merge: bool,
 ) -> Result<&'static str> {
     let in_progress = worktree.operation_in_progress().is_some();
-    let result = match (squash_message, continue_merge, in_progress) {
+    let result = match (squash, continue_merge, in_progress) {
         (Some(_), true, true) | (Some(_), false, true) | (None, _, _) => worktree
             .cherry_pick_captured(
                 lock,
@@ -4642,7 +4660,7 @@ fn complete_merge_recovery(
     if worktree.operation_in_progress().is_some() {
         bail!("git merge did not complete");
     }
-    if let (Some(message), true) = (squash_message, continue_merge) {
+    if let (Some(message), true) = (squash, continue_merge) {
         let starting_head =
             starting_head.ok_or_else(|| anyhow::anyhow!("squash merge has no starting commit"))?;
         if in_progress {
@@ -4651,9 +4669,12 @@ fn complete_merge_recovery(
                 bail!("git reset failed with status {}", exit_code(&run.status));
             }
         }
-        let run = worktree.create_commit_captured(lock, message)?;
-        if !run.status.success() {
-            bail!("git commit failed with status {}", exit_code(&run.status));
+        let status = match message {
+            SquashMode::Edit => worktree.edit_commit(lock)?,
+            SquashMode::Message(message) => worktree.create_commit_captured(lock, message)?.status,
+        };
+        if !status.success() {
+            bail!("git commit failed with status {}", exit_code(&status));
         }
     }
     Ok(if continue_merge {
@@ -4695,7 +4716,7 @@ fn finish_integration_recovery(
             complete_merge_recovery(
                 worktree,
                 lock,
-                integration.squash_message.as_deref(),
+                integration.squash.as_ref(),
                 integration.target.as_ref().map(|edge| &edge.base),
                 continue_integration,
             )?,
@@ -4853,7 +4874,7 @@ fn cmd_rebase(
                 original_base: former_edge.clone(),
                 target: Some(new_edge.clone()),
                 mode: format!("rebase:interactive={interactive},all={all}"),
-                squash_message: None,
+                squash: None,
             });
         }
         Ok(())
@@ -5084,7 +5105,7 @@ mod tests {
     fn integration_machine_gate_covers_every_integration_command() {
         for argv in [
             vec!["subspace", "merge", "work"],
-            vec!["subspace", "merge", "work", "-m", "msg"],
+            vec!["subspace", "merge", "work", "--squash", "-m", "msg"],
             vec!["subspace", "merge", "work", "--remove", "--delete-branch"],
             vec!["subspace", "rebase"],
             vec!["subspace", "rebase", "root", "--all"],
@@ -7085,7 +7106,7 @@ mod tests {
                         base: Sha::from_hex(&target).unwrap(),
                     }),
                     mode: "rebase:interactive=false,all=false".to_string(),
-                    squash_message: None,
+                    squash: None,
                 });
                 Ok(())
             })
@@ -7118,7 +7139,7 @@ mod tests {
                     original_base: None,
                     target: None,
                     mode: "merge".to_string(),
-                    squash_message: None,
+                    squash: None,
                 });
                 Ok(())
             })
@@ -7158,6 +7179,24 @@ mod tests {
         untracked: bool,
         remove: bool,
     ) -> Result<()> {
+        merge_fixture_mode(
+            fixture,
+            squash.map(|message| SquashMode::Message(message.to_string())),
+            staged,
+            unstaged,
+            untracked,
+            remove,
+        )
+    }
+
+    fn merge_fixture_mode(
+        fixture: &InspectionFixture,
+        squash: Option<SquashMode>,
+        staged: bool,
+        unstaged: bool,
+        untracked: bool,
+        remove: bool,
+    ) -> Result<()> {
         let lock = fixture.project.lock("test")?;
         fixture.project.metadata().update(&lock, |meta| {
             meta.default = Some("root".to_string());
@@ -7177,7 +7216,11 @@ mod tests {
             preview: false,
             command: Cmd::Merge {
                 source: Some("child".to_string()),
-                squash: squash.map(str::to_string),
+                squash: squash.is_some(),
+                message: squash.as_ref().and_then(|mode| match mode {
+                    SquashMode::Edit => None,
+                    SquashMode::Message(message) => Some(message.clone()),
+                }),
                 all: false,
                 staged,
                 unstaged,
@@ -7375,7 +7418,7 @@ mod tests {
                 base: starting_head,
             }),
             mode: "merge".to_string(),
-            squash_message: Some("squashed".to_string()),
+            squash: Some(SquashMode::Message("squashed".to_string())),
         };
         finish_integration_recovery(&fixture.project, &root, &wt, &lock, &integration, true)
             .unwrap();
@@ -7388,6 +7431,86 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(fixture.root.join("conflict.txt")).unwrap(),
             "resolved\n"
+        );
+    }
+
+    #[test]
+    fn squash_message_requires_squash_flag() {
+        assert!(Cli::try_parse_from(["subspace", "merge", "child", "-m", "message"]).is_err());
+        assert!(Cli::try_parse_from(["subspace", "merge", "child", "--squash"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["subspace", "merge", "child", "--squash", "-m", "message"])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn squash_without_message_requires_interactive_mode() {
+        let fixture = inspection_fixture();
+        let cli = Cli::parse_from(["subspace", "merge", "child", "--squash", "--no-interactive"]);
+        let result = cmd_merge(
+            &fixture.state,
+            &cli,
+            &HookRunner::new(Default::default(), subspace::hook::Stdout::Diagnostic),
+            cli.settings(false, false),
+            &mut output::Stdio::stdio(true, Verbosity::Normal),
+            "child",
+            Some(SquashMode::Edit),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "--squash requires -m in noninteractive mode"
+        );
+    }
+
+    #[test]
+    fn squash_editor_uses_git_commit_and_can_resume_after_failure() {
+        let fixture = inspection_fixture();
+        std::fs::write(fixture.child.join("change.txt"), "source\n").unwrap();
+        git(&fixture.child, &["add", "change.txt"]);
+        git(&fixture.child, &["commit", "-q", "-m", "source"]);
+        git(&fixture.root, &["config", "core.editor", "false"]);
+
+        let error =
+            merge_fixture_mode(&fixture, Some(SquashMode::Edit), false, false, false, false)
+                .expect_err("the editor must stop the squash commit");
+        assert!(error.to_string().contains("git exited"));
+        assert!(
+            fixture.project.metadata().read().unwrap().workspaces["root"]
+                .integration
+                .is_some()
+        );
+
+        let editor = fixture._dir.path().join("editor.sh");
+        std::fs::write(&editor, "printf 'edited squash\\n' > \"$1\"\n").unwrap();
+        git(
+            &fixture.root,
+            &["config", "core.editor", &format!("sh {}", editor.display())],
+        );
+        let project = fixture.project.clone();
+        let root = Workspace::new(project.clone(), "root".to_string());
+        let wt = root.worktree().unwrap();
+        let lock = project.lock("test").unwrap();
+        let integration = project.metadata().read().unwrap().workspaces["root"]
+            .integration
+            .clone()
+            .unwrap();
+        finish_integration_recovery(&project, &root, &wt, &lock, &integration, true).unwrap();
+
+        assert_eq!(
+            wt.get_commit_summary(&wt.head().unwrap()).unwrap(),
+            "edited squash"
+        );
+        assert!(
+            project.metadata().read().unwrap().workspaces["root"]
+                .integration
+                .is_none()
         );
     }
 
@@ -7707,7 +7830,8 @@ mod tests {
             preview: false,
             command: Cmd::Merge {
                 source: Some("child".to_string()),
-                squash: None,
+                squash: false,
+                message: None,
                 all: false,
                 staged: false,
                 unstaged: true,
@@ -7812,7 +7936,8 @@ mod tests {
             preview: false,
             command: Cmd::Merge {
                 source: Some("child".to_string()),
-                squash: None,
+                squash: false,
+                message: None,
                 all: false,
                 staged: false,
                 unstaged: false,
@@ -7913,7 +8038,8 @@ mod tests {
             preview: false,
             command: Cmd::Merge {
                 source: Some("root".to_string()),
-                squash: Some("squashed".to_string()),
+                squash: true,
+                message: Some("squashed".to_string()),
                 all: true,
                 staged: false,
                 unstaged: false,
@@ -7936,7 +8062,7 @@ mod tests {
             },
             &mut out,
             "root",
-            Some("squashed"),
+            Some(SquashMode::Message("squashed".to_string())),
             true,
             false,
             false,
@@ -7998,7 +8124,7 @@ mod tests {
                     original_base: None,
                     target: None,
                     mode: "merge".to_string(),
-                    squash_message: Some("unfinished".to_string()),
+                    squash: Some(SquashMode::Message("unfinished".to_string())),
                 });
                 Ok(())
             })
@@ -8017,7 +8143,8 @@ mod tests {
             preview: false,
             command: Cmd::Merge {
                 source: Some("root".to_string()),
-                squash: None,
+                squash: false,
+                message: None,
                 all: true,
                 staged: false,
                 unstaged: false,
@@ -8056,9 +8183,9 @@ mod tests {
                 .integration
                 .as_ref()
                 .unwrap()
-                .squash_message
-                .as_deref(),
-            Some("unfinished")
+                .squash
+                .as_ref(),
+            Some(&SquashMode::Message("unfinished".to_string()))
         );
         assert!(!fixture.child.join("new.txt").exists());
     }
@@ -8142,7 +8269,8 @@ mod tests {
             "root",
             Cmd::Merge {
                 source: Some("child".to_string()),
-                squash: None,
+                squash: false,
+                message: None,
                 all: true,
                 staged: false,
                 unstaged: true,
@@ -8202,7 +8330,8 @@ mod tests {
             "root",
             Cmd::Merge {
                 source: Some("child".to_string()),
-                squash: None,
+                squash: false,
+                message: None,
                 all: true,
                 staged: true,
                 unstaged: false,
@@ -8238,7 +8367,8 @@ mod tests {
             "root",
             Cmd::Merge {
                 source: Some("child".to_string()),
-                squash: None,
+                squash: false,
+                message: None,
                 all: true,
                 staged: false,
                 unstaged: false,
@@ -8269,7 +8399,8 @@ mod tests {
             "root",
             Cmd::Merge {
                 source: Some("child".to_string()),
-                squash: None,
+                squash: false,
+                message: None,
                 all: true,
                 staged: false,
                 unstaged: false,
@@ -8329,7 +8460,7 @@ mod tests {
                 original_base: None,
                 target: None,
                 mode: mode.to_string(),
-                squash_message: None,
+                squash: None,
             };
             assert!(require_recovery_operation(&integration, actual).is_ok());
             let error = require_recovery_operation(&integration, expected).unwrap_err();
@@ -8538,7 +8669,8 @@ mod tests {
             "root",
             Cmd::Merge {
                 source: Some("child".to_string()),
-                squash: None,
+                squash: false,
+                message: None,
                 all: true,
                 staged: false,
                 unstaged: true,
@@ -8636,6 +8768,7 @@ mod tests {
                 json!([
                     "mergeSource",
                     "squash",
+                    "message",
                     "all",
                     "staged",
                     "unstaged",

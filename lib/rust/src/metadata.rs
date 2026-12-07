@@ -151,6 +151,15 @@ pub struct WorkspaceMeta {
     pub integration: Option<IntegrationState>,
 }
 
+/// The message source for a squash commit.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub enum SquashMode {
+    /// Let Git open the commit editor.
+    Edit,
+    /// Use the supplied commit message.
+    Message(String),
+}
+
 /// The original inputs of an active merge or rebase.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct IntegrationState {
@@ -161,8 +170,8 @@ pub struct IntegrationState {
     pub target: Option<ParentEdge>,
     /// The integration mode.
     pub mode: String,
-    /// The squash message, when the merge uses squash mode.
-    pub squash_message: Option<String>,
+    /// The squash message source, when the merge uses squash mode.
+    pub squash: Option<SquashMode>,
 }
 
 /// Handle to a project's two metadata documents, `config/subspace.json` and `workspaces.json`.
@@ -462,7 +471,7 @@ mod tests {
                         base: sha("2222222222222222222222222222222222222222"),
                     }),
                     mode: "rebase:interactive=false,all=true".to_string(),
-                    squash_message: None,
+                    squash: None,
                 }),
             },
         );

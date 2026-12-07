@@ -1,8 +1,9 @@
 use std::{
     ffi::OsStr,
     io::Write,
+    os::fd::AsFd,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
 };
 
 use git2::{BranchType, Repository, StatusOptions, SubmoduleIgnore, SubmoduleStatus};
@@ -893,6 +894,19 @@ impl Worktree {
         message: &str,
     ) -> Result<CapturedGit> {
         git_run_capture(&self.path, ["commit", "-m", message])
+    }
+
+    /// Creates a commit with Git's editor and sends its output to the terminal.
+    pub fn edit_commit(&self, _lock: &ProjectLock) -> Result<ExitStatus> {
+        let terminal = std::io::stderr().as_fd().try_clone_to_owned()?;
+        Ok(git_command()
+            .arg("-C")
+            .arg(&self.path)
+            .arg("commit")
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::from(terminal))
+            .stderr(Stdio::inherit())
+            .status()?)
     }
 
     /// Returns the summary (first line) of a commit.
