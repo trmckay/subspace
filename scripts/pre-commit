@@ -111,4 +111,4 @@ fi
 restore_armed=1
 trap on_exit EXIT
 
-env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_PREFIX make check
+env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_PREFIX -u GIT_EDITOR make check
