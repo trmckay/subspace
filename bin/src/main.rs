@@ -476,8 +476,7 @@ enum ProjectAction {
     Clone {
         /// Remote URL to clone.
         remote: String,
-        /// Directory to create the project in (default: the CWD). The project lands at
-        /// `<dir>/<name>`.
+        /// Project directory (default: `<name>` in the CWD).
         dir: Option<String>,
         /// Name for the project (default: derived from the remote URL).
         #[arg(long)]
@@ -785,7 +784,7 @@ fn mutation_effects(state: &GlobalState, cli: &Cli, action: &str) -> Result<serd
                 }
                 ProjectAction::Clone { remote, dir, name } => {
                     let name = name.as_deref().unwrap_or_else(|| derive_clone_name(remote));
-                    serde_json::json!({"operation":"clone", "remote":remote, "name":name, "path":project_parent_dir(dir.as_deref())?.join(name)})
+                    serde_json::json!({"operation":"clone", "remote":remote, "name":name, "path":project_clone_path(dir.as_deref(), name)?})
                 }
                 ProjectAction::Init { path, name } => {
                     let path = PathBuf::from(path);
@@ -1707,21 +1706,15 @@ fn cmd_project(
     Ok(())
 }
 
-/// The directory that a new project goes under: `dir` when the caller gives one, and the current
-/// directory otherwise.
-fn project_parent_dir(dir: Option<&str>) -> Result<PathBuf> {
-    match dir {
-        Some(d) => {
-            let dir = PathBuf::from(d);
-            if dir.exists() {
-                Ok(dir.canonicalize()?)
-            } else if dir.is_absolute() {
-                Ok(dir)
-            } else {
-                Ok(std::env::current_dir()?.join(dir))
-            }
-        }
-        None => Ok(std::env::current_dir()?),
+/// Resolve the clone destination to the given directory or a directory named after the project.
+fn project_clone_path(dir: Option<&str>, name: &str) -> Result<PathBuf> {
+    let path = PathBuf::from(dir.unwrap_or(name));
+    if path.exists() {
+        Ok(path.canonicalize()?)
+    } else if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(std::env::current_dir()?.join(path))
     }
 }
 
@@ -2235,7 +2228,7 @@ fn cmd_project_clone(
     } else {
         remote.to_string()
     };
-    let path = project_parent_dir(dir)?.join(name);
+    let path = project_clone_path(dir, name)?;
     let planned = Project::new(name.to_string(), path.clone())?;
     hooks.run(HookKind::ProjectAdd, Phase::Pre, &project_fields(&planned))?;
     let holder = lock_holder(&Scope::Project(planned), cmd);
@@ -6251,7 +6244,18 @@ mod tests {
         for argv in commands {
             let cli = Cli::parse_from(argv);
             let action = mutation_action(&cli.command).unwrap();
-            mutation_effects(&state, &cli, action).unwrap();
+            let effect = mutation_effects(&state, &cli, action).unwrap();
+            if matches!(
+                cli.command,
+                Cmd::Project {
+                    action: ProjectAction::Clone { .. }
+                }
+            ) {
+                assert_eq!(
+                    effect["project"]["path"],
+                    json!(destination.canonicalize().unwrap())
+                );
+            }
         }
     }
 

@@ -168,7 +168,25 @@ fn relative_local_clone_source_resolves_from_the_caller() {
     fixture.remote();
     let (ok, result) = fixture.run(&["project", "clone", "remote.git", "projects", "--name", "p"]);
     assert!(ok, "{result}");
-    assert!(fixture.path("projects/p/worktrees/main").exists());
+    assert_eq!(
+        result["path"],
+        json!(fixture.path("projects").canonicalize().unwrap())
+    );
+    assert!(fixture.path("projects/worktrees/main").exists());
+    assert!(!fixture.path("projects/p").exists());
+}
+
+#[test]
+fn clone_without_a_directory_uses_the_project_name() {
+    let fixture = Fixture::new();
+    fixture.remote();
+    let (ok, result) = fixture.run(&["project", "clone", "remote.git", "--name", "p"]);
+    assert!(ok, "{result}");
+    assert_eq!(
+        result["path"],
+        json!(fixture.path("p").canonicalize().unwrap())
+    );
+    assert!(fixture.path("p/worktrees/main").exists());
 }
 
 #[test]
@@ -178,7 +196,7 @@ fn failed_clone_registration_leaves_no_project_or_state() {
     fixture.block_registry_in_pre_hook();
     let parent = fixture.path("projects");
     assert!(!fixture.clone(&parent).0);
-    assert!(!parent.join("p").exists());
+    assert!(!parent.exists());
     assert!(!fixture.state().exists());
     fixture.restore_registry();
     assert!(fixture.clone(&parent).0);
@@ -224,7 +242,7 @@ fn duplicate_clone_without_state_keeps_the_registered_project() {
             .unwrap()
             .contains("project already exists")
     );
-    assert!(!extra.join("p").exists());
+    assert!(!extra.exists());
     assert!(!fixture.state().exists());
     assert!(fixture.path("saved-state").exists());
     assert_eq!(
