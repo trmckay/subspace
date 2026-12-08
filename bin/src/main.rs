@@ -4198,68 +4198,52 @@ fn cmd_merge_in_context(
         all,
     )?;
 
+    let no_changes =
+        !(staged && staged_dirty || unstaged && unstaged_dirty || untracked && untracked_dirty);
+    if commits.is_empty() && no_changes {
+        out.note("nothing to merge");
+        out.success(&machine::MergeJson {
+            project: project.name(),
+            workspace: dest_ws.name(),
+            source: source_ws.name(),
+            squash: squash.is_some(),
+            staged,
+            unstaged,
+            untracked,
+            commits: Vec::new(),
+            removed: None,
+        })?;
+        return Ok(());
+    }
+
     if settings.interactive {
-        let no_changes =
-            !(staged && staged_dirty || unstaged && unstaged_dirty || untracked && untracked_dirty);
-        if commits.is_empty() && no_changes {
-            out.diagnostic("nothing to merge");
-            out.success(&machine::MergeJson {
-                project: project.name(),
-                workspace: dest_ws.name(),
-                source: source_ws.name(),
-                squash: squash.is_some(),
-                staged,
-                unstaged,
-                untracked,
-                commits: Vec::new(),
-                removed: None,
-            })?;
-            return Ok(());
-        }
-        let title = format!(
-            "Merge {} into {}",
-            source_ws.full_name(),
-            dest_ws.full_name()
-        );
-        let title = if settings.color {
-            format!("\x1b[1m{title}\x1b[0m")
-        } else {
-            title
-        };
-        if out.json() {
-            out.report(&title);
-            out.report("");
-        } else {
-            println!("{title}\n");
-        }
-        let log_args = ["-1".to_string(), git_color_arg(settings)];
-        for commit in &commits {
-            if out.json() {
-                let run = dest_wt.log_captured(Some(&commit.sha()), &log_args)?;
-                for line in run.stdout.lines() {
-                    out.diagnostic(line);
+        if settings.verbosity != Verbosity::Quiet {
+            let log_args = ["-1".to_string(), git_color_arg(settings)];
+            for commit in &commits {
+                if out.json() {
+                    let run = dest_wt.log_captured(Some(&commit.sha()), &log_args)?;
+                    for line in run.stdout.lines() {
+                        out.diagnostic(line);
+                    }
+                } else {
+                    dest_wt.log(Some(&commit.sha()), &log_args)?;
                 }
-            } else {
-                dest_wt.log(Some(&commit.sha()), &log_args)?;
             }
         }
         if report_declined(
             confirm(
                 settings,
-                &format!("\nmerge into {}? [y/N] ", dest_ws.full_name()),
+                &format!(
+                    "merge {} into {}? [y/N] ",
+                    source_ws.full_name(),
+                    dest_ws.full_name()
+                ),
             )?,
             "the merge was declined",
             out,
         ) {
             return Ok(());
         }
-    }
-
-    if squash.is_some()
-        && commits.is_empty()
-        && !(staged && staged_dirty || unstaged && unstaged_dirty || untracked && untracked_dirty)
-    {
-        bail!("nothing to merge");
     }
 
     let destination_stash = if squash.is_some() {
@@ -4335,7 +4319,19 @@ fn cmd_merge_in_context(
                     Ok(())
                 })?;
                 restored?;
-                bail!("nothing to merge");
+                out.note("nothing to merge");
+                out.success(&machine::MergeJson {
+                    project: project.name(),
+                    workspace: dest_ws.name(),
+                    source: source_ws.name(),
+                    squash: true,
+                    staged,
+                    unstaged,
+                    untracked,
+                    commits: Vec::new(),
+                    removed: None,
+                })?;
+                return Ok(());
             }
             let status = match message {
                 SquashMode::Edit => dest_wt.edit_commit(&lock)?,
@@ -7930,7 +7926,7 @@ mod tests {
             false,
             false,
         );
-        assert_eq!(result.unwrap_err().to_string(), "nothing to merge");
+        result.unwrap();
         assert_eq!(git_head(&fixture.child), original_head);
         assert!(
             project.metadata().read().unwrap().workspaces["child"]
