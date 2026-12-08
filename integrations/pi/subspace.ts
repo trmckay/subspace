@@ -552,7 +552,7 @@ export default function (pi: ExtensionAPI, dependencies: Dependencies = {}): voi
 						call.action === "mergeContinue" || call.action === "rebaseContinue"
 							? ["GIT_EDITOR=true", command, ...args]
 							: args,
-						{ ...runOptions, cwd: ctx.cwd, signal },
+						{ ...runOptions, signal },
 					),
 				cwd: ctx.cwd,
 				signal,
@@ -562,9 +562,13 @@ export default function (pi: ExtensionAPI, dependencies: Dependencies = {}): voi
 				const binding = dependencies.subspaceToolBinding ?? { ACTION_NAMES, runAction };
 				if (!binding.ACTION_NAMES.includes(call.action)) throw new Error(`The binding has no ${call.action} action.`);
 				const selected =
-					call.action !== "path" && typeof call.project === "string" && typeof call.workspace === "string"
+					call.action !== "path" && typeof call.project === "string"
 						? await binding.runAction(
-								{ action: "path", project: call.project, workspace: call.workspace },
+								{
+									action: "path",
+									project: call.project,
+									...(typeof call.workspace === "string" ? { workspace: call.workspace } : {}),
+								},
 								{ exec: options.exec, cwd: ctx.cwd, ...(signal ? { signal } : {}) },
 							)
 						: undefined;
