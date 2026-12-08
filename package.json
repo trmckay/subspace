@@ -12,7 +12,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "lint": "prettier --check lib/ts/*.ts integrations/pi/*.ts && tsc --noEmit -p tsconfig.json",
-    "test": "npm run build && node --test dist/lib/ts/index.test.js"
+    "test": "npm run build && node --test dist/lib/ts/index.test.js dist/integrations/pi/subspace.test.js"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.5.0",
