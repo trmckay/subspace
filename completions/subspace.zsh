@@ -120,7 +120,6 @@ function _subspace() {
                 'list:list workspace names'
                 'show:print workspace summaries and changed paths'
                 'inspect:inspect a workspace or project'
-                'compare:compare workspaces'
                 'capabilities:report the machine protocol'
                 'add:add a workspace from a ref or another workspace'
                 'branch:add a workspace nested under the current one'
@@ -208,8 +207,6 @@ function _subspace() {
                     : ;;
                 inspect)
                     _arguments '1:target:(workspace project)' ;;
-                compare)
-                    _arguments '1:workspace:_subspace_names' ;;
                 default)
                     _arguments \
                         '--set[set the default workspace]:workspace:_subspace_plain_names' ;;

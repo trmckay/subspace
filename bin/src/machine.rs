@@ -501,32 +501,6 @@ pub struct ReparentOwned {
 }
 
 #[derive(Serialize)]
-pub struct WorkspaceComparison {
-    pub project: String,
-    pub current: String,
-    pub workspace: String,
-    pub current_head: String,
-    pub workspace_head: String,
-    pub commits: ComparisonCommits,
-    pub statistics: String,
-    pub paths: Vec<ComparisonPath>,
-    pub dirty_paths: Vec<String>,
-    pub rewritten: bool,
-}
-
-#[derive(Serialize)]
-pub struct ComparisonCommits {
-    pub current_only: Vec<Sha>,
-    pub workspace_only: Vec<Sha>,
-}
-
-#[derive(Serialize)]
-pub struct ComparisonPath {
-    pub status: String,
-    pub path: String,
-}
-
-#[derive(Serialize)]
 pub struct WorkspaceJson<'a> {
     pub name: &'a str,
     pub branch: Option<&'a str>,

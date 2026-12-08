@@ -145,8 +145,6 @@ function resultSummary(action: ActionName | undefined, value: unknown): string {
 			return `${stringField(data, "project")}/${stringField(data, "name")}`;
 		case "inspectProject":
 			return `${stringField(data, "project")}: project inspection`;
-		case "compare":
-			return `${stringField(data, "current") ?? "workspace"} vs ${stringField(data, "workspace") ?? "workspace"}`;
 		case "diff":
 		case "log":
 		case "commits": {
@@ -258,9 +256,6 @@ export const ACTIONS = {
 	show: { fields: {} },
 	inspectWorkspace: { fields: {} },
 	inspectProject: { fields: {} },
-	compare: {
-		fields: { other: Type.String({ description: "Workspace name or @sigil to compare with the current workspace." }) },
-	},
 	tree: { fields: {} },
 	diff: { fields: RANGE_FIELDS },
 	log: { fields: RANGE_FIELDS },
@@ -544,7 +539,6 @@ export default function (pi: ExtensionAPI, dependencies: Dependencies = {}): voi
 		promptGuidelines: [
 			"Pass only fields whose description names the selected action. Required fields are marked (required).",
 			"For diff and log, pass both from and to. Both compare from their merge base.",
-			"Bad call: compare with output or paths. Compare accepts only other.",
 			"For add, pass parent to create a child. Without parent or parentOf, add creates a root workspace. ref selects its Git start point. branch selects its Git branch. Neither sets its parent.",
 		],
 		parameters: actionParams(Object.keys(ACTIONS) as ActionName[]),

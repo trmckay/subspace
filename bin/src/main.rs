@@ -195,11 +195,6 @@ enum Cmd {
         #[command(subcommand)]
         target: InspectTarget,
     },
-    /// Compare the current workspace with another workspace.
-    Compare {
-        /// Workspace name or @sigil to compare with the current workspace.
-        workspace: String,
-    },
     /// Print the workspace tree with status indicators.
     #[command(alias = "st")]
     Tree,
@@ -659,7 +654,6 @@ fn json_supported(cmd: &Cmd) -> bool {
             | Cmd::List { .. }
             | Cmd::Show
             | Cmd::Inspect { .. }
-            | Cmd::Compare { .. }
             | Cmd::Tree
             | Cmd::Diff { .. }
             | Cmd::Log { .. }
@@ -1238,7 +1232,6 @@ fn machine_action_fields(name: &str) -> &'static [&'static str] {
         "default" => &["set"],
         "branchPrefix" | "workspaceBranch" => &["set", "unset"],
         "list" => &["parents"],
-        "compare" => &["other"],
         "diff" | "log" => &["from", "to", "output", "paths"],
         "commits" => &["diff"],
         "projectRemove" => &["name", "removeDirectory"],
@@ -1289,7 +1282,6 @@ fn machine_action_fields(name: &str) -> &'static [&'static str] {
 
 fn machine_action_required(name: &str) -> &'static [&'static str] {
     match name {
-        "compare" => &["other"],
         "diff" | "log" => &["from", "to"],
         "projectRemove" => &["name"],
         "projectRename" => &["name", "newName"],
@@ -1340,7 +1332,6 @@ fn machine_capabilities() -> serde_json::Value {
         "show",
         "inspectWorkspace",
         "inspectProject",
-        "compare",
         "tree",
         "diff",
         "log",
@@ -1481,7 +1472,6 @@ fn run(cli: &Cli, out: &mut output::Stdio) -> Result<()> {
         Cmd::List { parents } => cmd_list(&state, cli, out, *parents),
         Cmd::Show => cmd_show(&state, cli, out, settings),
         Cmd::Inspect { target } => cmd_inspect(&state, cli, out, target),
-        Cmd::Compare { workspace } => cmd_compare(&state, cli, out, workspace),
         Cmd::Tree => cmd_tree(&state, cli, out, settings),
         Cmd::Diff { range, args } => cmd_diff(&state, cli, out, settings, range, args),
         Cmd::Log { range, args } => cmd_log(&state, cli, out, settings, range, args),
@@ -2685,84 +2675,6 @@ fn inspect_in_context<R: Write, D: Write, M: Write>(
                 out.report(project.name());
             }
         }
-    }
-    Ok(())
-}
-
-fn cmd_compare<R: Write, D: Write, M: Write>(
-    state: &GlobalState,
-    cli: &Cli,
-    out: &mut output::Channel<R, D, M>,
-    target: &str,
-) -> Result<()> {
-    compare_in_context(state, resolve_context(state, cli)?, out, target)
-}
-
-fn compare_in_context<R: Write, D: Write, M: Write>(
-    state: &GlobalState,
-    ctx: Context,
-    out: &mut output::Channel<R, D, M>,
-    target: &str,
-) -> Result<()> {
-    let current = ctx.scope.require_workspace()?;
-    let other = ctx.resolve_target(state, target, TargetScope::Any)?;
-    let current_wt = current.worktree()?;
-    let other_wt = other.worktree()?;
-    let current_head = current_wt.head()?;
-    let other_head = other_wt.head()?;
-    let current_only = other_wt.commits_only_in(&current_head, &other_head)?;
-    let workspace_only = other_wt.commits_only_in(&other_head, &current_head)?;
-    let range = format!("{}...{}", current_head.sha(), other_head.sha());
-    let diff = worktree::git_command()
-        .arg("-C")
-        .arg(other.path())
-        .args(["diff", "--stat", &range])
-        .output()?;
-    let names = worktree::git_command()
-        .arg("-C")
-        .arg(other.path())
-        .args(["diff", "--name-status", &range])
-        .output()?;
-    let paths = String::from_utf8_lossy(&names.stdout)
-        .lines()
-        .filter_map(|line| {
-            let (status, path) = line.split_once('\t')?;
-            Some(machine::ComparisonPath {
-                status: status.to_string(),
-                path: path.to_string(),
-            })
-        })
-        .collect();
-    let dirty_paths = other_wt
-        .status()?
-        .index
-        .into_iter()
-        .chain(other_wt.status()?.worktree)
-        .map(|(path, _)| path.display().to_string())
-        .collect();
-    let current_meta = current.project().metadata().read()?;
-    let rewritten = current
-        .info(&current_meta)?
-        .parent
-        .is_some_and(|p| p.name == other.name() && p.rewritten);
-    if out.json() {
-        out.success(&machine::WorkspaceComparison {
-            project: current.project().name().to_string(),
-            current: current.name().to_string(),
-            workspace: other.name().to_string(),
-            current_head: current_head.sha(),
-            workspace_head: other_head.sha(),
-            commits: machine::ComparisonCommits {
-                current_only,
-                workspace_only,
-            },
-            statistics: String::from_utf8_lossy(&diff.stdout).trim().to_string(),
-            paths,
-            dirty_paths,
-            rewritten,
-        })?;
-    } else {
-        out.report(&format!("{} vs {}", current.name(), other.name()));
     }
     Ok(())
 }
@@ -7276,9 +7188,6 @@ mod tests {
             Context::for_workspace(Workspace::new(fixture.project.clone(), "child".to_string()));
         match &cli.command {
             Cmd::Inspect { target } => inspect_in_context(ctx, &mut out, target).unwrap(),
-            Cmd::Compare { workspace } => {
-                compare_in_context(&fixture.state, ctx, &mut out, workspace).unwrap()
-            }
             _ => unreachable!(),
         }
         assert_eq!(out.finish(), 0);
@@ -7342,59 +7251,6 @@ mod tests {
                 .as_deref(),
             Some("child")
         );
-    }
-
-    #[test]
-    fn comparison_clean_workspace_has_no_dirty_paths_or_rewrite() {
-        let fixture = inspection_fixture();
-        let value = inspection_document(
-            &fixture,
-            Cmd::Compare {
-                workspace: "root".to_string(),
-            },
-        );
-        assert_eq!(value["dirty_paths"], json!([]));
-        assert_eq!(value["rewritten"], false);
-        assert_eq!(value["paths"], json!([]));
-    }
-
-    #[test]
-    fn comparison_dirty_workspace_lists_sorted_worktree_paths() {
-        let fixture = inspection_fixture();
-        std::fs::write(fixture.root.join("dirty.txt"), "dirty\n").unwrap();
-        let value = inspection_document(
-            &fixture,
-            Cmd::Compare {
-                workspace: "root".to_string(),
-            },
-        );
-        assert_eq!(value["dirty_paths"], json!(["dirty.txt"]));
-    }
-
-    #[test]
-    fn comparison_divergent_workspaces_reports_commits_and_paths() {
-        let fixture = inspection_fixture();
-        std::fs::write(fixture.child.join("child.txt"), "child\n").unwrap();
-        git(&fixture.child, &["add", "."]);
-        git(&fixture.child, &["commit", "-q", "-m", "child"]);
-        std::fs::write(fixture.root.join("root.txt"), "root\n").unwrap();
-        git(&fixture.root, &["add", "."]);
-        git(&fixture.root, &["commit", "-q", "-m", "root"]);
-        let value = inspection_document(
-            &fixture,
-            Cmd::Compare {
-                workspace: "root".to_string(),
-            },
-        );
-        assert_eq!(
-            value["commits"]["current_only"].as_array().unwrap().len(),
-            1
-        );
-        assert_eq!(
-            value["commits"]["workspace_only"].as_array().unwrap().len(),
-            1
-        );
-        assert_eq!(value["paths"][0]["path"], "root.txt");
     }
 
     #[test]
@@ -8692,7 +8548,7 @@ mod tests {
     }
 
     #[test]
-    fn comparison_rewritten_parent_reports_rewrite_state() {
+    fn workspace_inspection_reports_rewritten_parent() {
         let fixture = inspection_fixture();
         std::fs::write(fixture.root.join("base.txt"), "rewritten\n").unwrap();
         git(&fixture.root, &["add", "base.txt"]);
@@ -8712,13 +8568,11 @@ mod tests {
         );
         let value = inspection_document(
             &fixture,
-            Cmd::Compare {
-                workspace: "root".to_string(),
+            Cmd::Inspect {
+                target: InspectTarget::Workspace,
             },
         );
-        assert_eq!(value["current"], "child");
-        assert_eq!(value["workspace"], "root");
-        assert!(value.get("rewritten").is_some());
+        assert_eq!(value["status"]["parent"]["rewritten"], true);
     }
 
     #[test]
@@ -8811,11 +8665,10 @@ mod tests {
     }
 
     #[test]
-    fn machine_read_actions_cover_inspection_and_comparison() {
+    fn machine_read_actions_cover_inspection() {
         for argv in [
             ["subspace", "inspect", "workspace"].as_slice(),
             ["subspace", "inspect", "project"].as_slice(),
-            ["subspace", "compare", "root"].as_slice(),
         ] {
             assert!(
                 json_supported(&Cli::parse_from(argv).command),
@@ -8840,7 +8693,6 @@ mod tests {
         &["subspace", "show"],
         &["subspace", "inspect", "workspace"],
         &["subspace", "inspect", "project"],
-        &["subspace", "compare", "other"],
         &["subspace", "tree"],
         &["subspace", "diff"],
         &["subspace", "log"],
@@ -8908,7 +8760,6 @@ mod tests {
                     InspectTarget::Project => "project",
                 }
             ),
-            Cmd::Compare { .. } => "compare".to_string(),
             Cmd::Tree => "tree".to_string(),
             Cmd::Diff { .. } => "diff".to_string(),
             Cmd::Log { .. } => "log".to_string(),
