@@ -25,9 +25,9 @@ use subspace::{
     scope::{Context, Scope, TargetScope},
     snapshot,
     workspace::{
-        RebaseIo, RebaseMode, RebaseOutcome, RelinkPlan, RepairPlan, ReparentPlan, Workspace,
-        WorkspaceInfo, WorkspaceTree, apply_relinks, plan_insert_parent, plan_relinks, plan_repair,
-        plan_reparents, require_merge_chains_current, validate_name,
+        EdgeCommits, EdgeRelation, RebaseIo, RebaseMode, RebaseOutcome, RelinkPlan, RepairPlan,
+        ReparentPlan, Workspace, WorkspaceTree, apply_relinks, plan_insert_parent, plan_relinks,
+        plan_repair, plan_reparents, require_merge_chains_current, validate_name,
     },
     worktree::{self, InProgressOperation, Worktree},
 };
@@ -208,7 +208,7 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// List commits since the merge base in Git order, expanding names and @sigils.
+    /// List commits since the merge base, or edge commits with --parent.
     #[command(trailing_var_arg = true)]
     Log {
         #[command(flatten)]
@@ -218,7 +218,7 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Show the workspace's commits since its stored fork point.
+    /// Show commits after the stored fork point on the child side.
     Commits {
         /// Show one combined diff instead of the commit log.
         #[arg(long)]
@@ -1008,13 +1008,7 @@ fn merge_commits(
         }
         edge.base
     };
-    let candidates = wt.list_revisions(&anchor, source)?;
-    let unique: HashSet<Sha> = wt
-        .list_unique_revisions(dest, source)?
-        .into_iter()
-        .collect();
-    let (applied, dropped) = candidates.into_iter().partition(|sha| unique.contains(sha));
-    Ok((applied, dropped, anchor))
+    Ok((wt.list_revisions(&anchor, source)?, Vec::new(), anchor))
 }
 
 fn integration_preview(state: &GlobalState, cli: &Cli) -> Result<machine::IntegrationPreview> {
@@ -1156,20 +1150,16 @@ fn integration_preview_in_context(
                     all: *all,
                 },
             )?;
-            let replay_base = match &plan {
-                subspace::workspace::RebasePlan::SkipReplay => onto_head.commit(),
+            let replayed = match &plan {
+                subspace::workspace::RebasePlan::SkipReplay => Vec::new(),
                 subspace::workspace::RebasePlan::Replay { branch_point } => {
-                    (*branch_point).map_or_else(|| wt.merge_base(&onto_head, &head), Ok)?
+                    let replay_base =
+                        (*branch_point).map_or_else(|| wt.merge_base(&onto_head, &head), Ok)?;
+                    wt.list_revisions(&replay_base, &head)?
                 }
             };
-            let replayed = wt.list_revisions(&replay_base, &head)?;
-            let unique = wt.list_unique_revisions(&onto_head, &head)?;
-            applied = replayed.iter().map(|sha| sha.sha()).collect();
-            dropped = replayed
-                .iter()
-                .filter(|sha| !unique.iter().any(|item| item == *sha))
-                .map(|sha| sha.sha())
-                .collect();
+            applied = replayed.iter().map(Sha::sha).collect();
+            dropped = Vec::new();
             changed = committed_paths(&wt, &replayed)?;
             let merge_base = wt.merge_base(&onto_head, &head)?;
             let onto_commits = wt.list_revisions(&merge_base, &onto_head)?;
@@ -2525,11 +2515,7 @@ fn cmd_show(
             } else {
                 println!(
                     "{}",
-                    format::format_workspace_details(
-                        workspace.name(),
-                        &workspace_label(&info),
-                        color
-                    )
+                    format::format_workspace_details(workspace.name(), &info, color)
                 );
             }
         }
@@ -2561,11 +2547,7 @@ fn cmd_show(
                     match info_map.get(ws.name()) {
                         Some(info) => println!(
                             "{}",
-                            format::format_workspace_details(
-                                ws.name(),
-                                &workspace_label(info),
-                                color
-                            )
+                            format::format_workspace_details(ws.name(), info, color)
                         ),
                         None => println!("{}", ws.name()),
                     }
@@ -2679,17 +2661,6 @@ fn inspect_in_context<R: Write, D: Write, M: Write>(
     Ok(())
 }
 
-fn workspace_label(info: &WorkspaceInfo) -> format::WorkspaceLabel<'_> {
-    format::WorkspaceLabel {
-        git_status: &info.git_status,
-        parent: info.parent.as_ref().map(|p| format::ParentInfo {
-            commits_behind: p.commits_behind,
-            commits_ahead: p.commits_ahead,
-        }),
-        operation: info.operation,
-    }
-}
-
 fn cmd_tree(
     state: &GlobalState,
     cli: &Cli,
@@ -2743,9 +2714,7 @@ fn cmd_tree(
                 ws.name().to_string()
             };
             match info_map.get(ws.name()) {
-                Some(info) => {
-                    format::format_tree_workspace(&display_name, &workspace_label(info), color)
-                }
+                Some(info) => format::format_tree_workspace(&display_name, info, color),
                 None => display_name,
             }
         };
@@ -3117,6 +3086,27 @@ fn cmd_diff(
     Ok(())
 }
 
+fn required_edge_commits(ws: &Workspace, meta: &ProjectMeta) -> Result<EdgeCommits> {
+    match ws.edge(meta)? {
+        Some(EdgeRelation::Known(commits)) => Ok(commits),
+        Some(EdgeRelation::Unknown { workspace }) => {
+            Err(Error::ForkPointOutsideHistory(workspace).into())
+        }
+        None => Err(Error::NoParentForkPoint(ws.name().to_string()).into()),
+    }
+}
+
+fn edge_log_args(mut commits: Vec<Sha>) -> Vec<String> {
+    commits.reverse();
+    let mut args = vec!["--no-walk=unsorted".to_string()];
+    if commits.is_empty() {
+        args.extend(["HEAD".to_string(), "^HEAD".to_string()]);
+    } else {
+        args.extend(commits.iter().map(Sha::sha));
+    }
+    args
+}
+
 fn cmd_log(
     state: &GlobalState,
     cli: &Cli,
@@ -3129,7 +3119,17 @@ fn cmd_log(
     let ws = ctx.scope.require_workspace()?;
     let wt = ws.worktree()?;
     warn_if_range_parent_rewritten(&ctx, state, ws, range, out)?;
-    let (rev, extra) = split_target(&ctx, state, range, args)?;
+    let (rev, extra, edge_commits) = if range.parent {
+        if let Some(first) = args.first().filter(|first| !first.starts_with('-')) {
+            bail!("range flag conflicts with positional target: {first}");
+        }
+        let meta = ws.project().metadata().read()?;
+        let edge = required_edge_commits(ws, &meta)?;
+        (Some(edge.diff_spec()), args, Some(edge.ahead))
+    } else {
+        let (rev, extra) = split_target(&ctx, state, range, args)?;
+        (rev, extra, None)
+    };
     let (settings, extra) =
         take_passthrough_color(capture_settings(cli, settings, out), out.json(), extra);
     let mut log_args: Vec<String> = vec![git_color_arg(settings)];
@@ -3143,26 +3143,29 @@ fn cmd_log(
             .to_string(),
         );
     }
-    if rev.as_deref().is_some_and(|r| r.contains("...")) {
+    if let Some(commits) = edge_commits {
+        log_args.extend(edge_log_args(commits));
+    } else if rev.as_deref().is_some_and(|r| r.contains("...")) {
         log_args.push("--right-only".to_string());
     }
+    let log_rev = if range.parent { None } else { rev.as_deref() };
     log_args.extend(extra);
     if !range.paths.is_empty() {
         log_args.push("--".to_string());
         log_args.extend(range.paths.iter().cloned());
     }
     if out.json() {
-        let run = wt.log_captured(rev.as_deref(), &log_args)?;
+        let run = wt.log_captured(log_rev, &log_args)?;
         return report_passthrough(out, "log", rev.as_deref(), &log_args, &run);
     }
-    let st = wt.log(rev.as_deref(), &log_args)?;
+    let st = wt.log(log_rev, &log_args)?;
     if !st.success() {
         process::exit(st.code().unwrap_or(1));
     }
     Ok(())
 }
 
-/// Shows the selected workspace's commits or their combined diff from its fork point.
+/// Shows the selected workspace's edge commits or its combined diff from the fork point.
 fn cmd_commits(
     state: &GlobalState,
     cli: &Cli,
@@ -3174,25 +3177,29 @@ fn cmd_commits(
     let ctx = resolve_context(state, cli)?;
     let ws = ctx.scope.require_workspace()?;
     let meta = ws.project().metadata().read()?;
-    let range = ws.commits_range(&meta)?.git_spec();
     let wt = ws.worktree()?;
     let (settings, extra) =
         take_passthrough_color(capture_settings(cli, settings, out), out.json(), args);
     let mut git_args = vec![git_color_arg(settings)];
+    let edge = required_edge_commits(ws, &meta)?;
+    let range = edge.diff_spec();
+    if !diff {
+        git_args.extend(edge_log_args(edge.ahead));
+    }
     git_args.extend(extra);
     let command = if diff { "diff" } else { "log" };
     if out.json() {
         let run = if diff {
             wt.diff_captured(Some(&range), &git_args)?
         } else {
-            wt.log_captured(Some(&range), &git_args)?
+            wt.log_captured(None, &git_args)?
         };
         return report_passthrough(out, command, Some(&range), &git_args, &run);
     }
     let st = if diff {
         wt.diff(Some(&range), &git_args)?
     } else {
-        wt.log(Some(&range), &git_args)?
+        wt.log(None, &git_args)?
     };
     if !st.success() {
         process::exit(st.code().unwrap_or(1));
@@ -4307,7 +4314,7 @@ fn cmd_merge_in_context(
                     bail!("git exited with status {}", exit_code(&run.status));
                 }
             }
-            if dest_wt.status()?.index.is_empty() {
+            if dest_wt.status()?.index.is_empty() && commits.is_empty() {
                 let restored = destination_stash
                     .as_ref()
                     .map(|sha| restore_destination_changes(&dest_wt, &lock, sha))
@@ -5000,7 +5007,7 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
     use serde_json::json;
-    use subspace::workspace::Unrepairable;
+    use subspace::workspace::{Unrepairable, WorkspaceInfo};
 
     #[test]
     fn integration_machine_gate_covers_every_integration_command() {
@@ -5422,8 +5429,18 @@ mod tests {
             },
             parent: Some(subspace::workspace::ParentData {
                 name: "root".to_string(),
-                commits_behind: 2,
-                commits_ahead: 3,
+                relation: EdgeRelation::Known(EdgeCommits {
+                    base: Sha::from_hex("0123456789abcdef0123456789abcdef01234567").unwrap(),
+                    tip: Sha::from_hex("0123456789abcdef0123456789abcdef01234567").unwrap(),
+                    behind: vec![
+                        Sha::from_hex("0123456789012345678901234567890123456789").unwrap();
+                        2
+                    ],
+                    ahead: vec![
+                        Sha::from_hex("0123456789012345678901234567890123456789").unwrap();
+                        3
+                    ],
+                }),
                 rewritten: true,
                 replay_base: Some(
                     Sha::from_hex("0123456789abcdef0123456789abcdef01234567").unwrap(),
@@ -7841,13 +7858,13 @@ mod tests {
     }
 
     #[test]
-    fn empty_squash_does_not_leave_recovery_state() {
+    fn empty_squash_of_commits_creates_one_commit_and_clears_recovery_state() {
         if std::env::var_os("SUBSPACE_EMPTY_SQUASH_TEST").is_none() {
             let home = tempfile::tempdir().unwrap();
             let output = process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "tests::empty_squash_does_not_leave_recovery_state",
+                    "tests::empty_squash_of_commits_creates_one_commit_and_clears_recovery_state",
                 ])
                 .env("SUBSPACE_EMPTY_SQUASH_TEST", "1")
                 .env("HOME", home.path())
@@ -7927,7 +7944,8 @@ mod tests {
             false,
         );
         result.unwrap();
-        assert_eq!(git_head(&fixture.child), original_head);
+        assert_ne!(git_head(&fixture.child), original_head);
+        git(&fixture.child, &["diff", "--quiet", &original_head, "HEAD"]);
         assert!(
             project.metadata().read().unwrap().workspaces["child"]
                 .integration
@@ -8169,10 +8187,7 @@ mod tests {
         );
         assert_eq!(value["plan"]["stopped"], false);
         assert_eq!(value["plan"]["anchors"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            value["plan"]["applied_commits"].as_array().unwrap().len(),
-            1
-        );
+        assert_eq!(value["plan"]["applied_commits"], json!([]));
     }
 
     #[test]
@@ -8210,7 +8225,7 @@ mod tests {
     }
 
     #[test]
-    fn integration_preview_reports_dropped_patches_and_rewritten_anchors() {
+    fn integration_preview_keeps_matching_merge_patches() {
         let fixture = inspection_fixture();
         std::fs::write(fixture.root.join("same.txt"), "same\n").unwrap();
         git(&fixture.root, &["add", "same.txt"]);
@@ -8235,12 +8250,71 @@ mod tests {
                 abort: false,
             },
         );
+        assert_eq!(value["plan"]["dropped_commits"], json!([]));
         assert_eq!(
-            value["plan"]["dropped_commits"].as_array().unwrap().len(),
+            value["plan"]["applied_commits"].as_array().unwrap().len(),
             1
         );
         assert_eq!(value["plan"]["overlap_paths"], json!(["same.txt"]));
         assert_eq!(value["plan"]["requested_unstaged_paths"], json!([]));
+    }
+
+    #[test]
+    fn integration_preview_selects_merge_commits_on_the_edge() {
+        let fixture = inspection_fixture();
+        std::fs::write(fixture.child.join("child.txt"), "child\n").unwrap();
+        git(&fixture.child, &["add", "child.txt"]);
+        git(&fixture.child, &["commit", "-q", "-m", "child change"]);
+        std::fs::write(fixture.root.join("parent.txt"), "parent\n").unwrap();
+        git(&fixture.root, &["add", "parent.txt"]);
+        git(&fixture.root, &["commit", "-q", "-m", "parent change"]);
+        let parent_head = git_head(&fixture.root);
+        git(
+            &fixture.child,
+            &["merge", "--no-ff", &parent_head, "-m", "merged parent"],
+        );
+        let merge = integration_document(
+            &fixture,
+            "root",
+            Cmd::Merge {
+                source: Some("child".to_string()),
+                squash: false,
+                message: None,
+                all: false,
+                staged: false,
+                unstaged: false,
+                untracked: false,
+                remove: false,
+                delete_branch: false,
+                resume: false,
+                abort: false,
+            },
+        );
+        assert_eq!(merge["plan"]["dropped_commits"], json!([]));
+        assert_eq!(
+            merge["plan"]["applied_commits"].as_array().unwrap().len(),
+            3
+        );
+
+        std::fs::write(fixture.root.join("next.txt"), "next\n").unwrap();
+        git(&fixture.root, &["add", "next.txt"]);
+        git(&fixture.root, &["commit", "-q", "-m", "next change"]);
+        let rebase = integration_document(
+            &fixture,
+            "child",
+            Cmd::Rebase {
+                base: Some("root".to_string()),
+                interactive: false,
+                all: false,
+                resume: false,
+                abort: false,
+            },
+        );
+        assert_eq!(rebase["plan"]["dropped_commits"], json!([]));
+        assert_eq!(
+            rebase["plan"]["applied_commits"].as_array().unwrap().len(),
+            3
+        );
     }
 
     #[test]
@@ -8279,7 +8353,7 @@ mod tests {
     }
 
     #[test]
-    fn integration_preview_reports_rebase_drops_and_committed_overlap() {
+    fn integration_preview_keeps_matching_rebase_patches_and_committed_overlap() {
         let fixture = inspection_fixture();
         std::fs::write(fixture.root.join("same.txt"), "same\n").unwrap();
         git(&fixture.root, &["add", "same.txt"]);
@@ -8298,8 +8372,9 @@ mod tests {
                 abort: false,
             },
         );
+        assert_eq!(value["plan"]["dropped_commits"], json!([]));
         assert_eq!(
-            value["plan"]["dropped_commits"].as_array().unwrap().len(),
+            value["plan"]["applied_commits"].as_array().unwrap().len(),
             1
         );
         assert_eq!(value["plan"]["changed_paths"], json!(["same.txt"]));

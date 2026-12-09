@@ -18,20 +18,36 @@ use crate::{
     worktree::{InProgressOperation, UpstreamStatus, Worktree},
 };
 
-/// The commits of a workspace from its stored fork point to HEAD.
+/// The fork point, child tip, and commit lists of a workspace's parent edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommitRange {
+pub struct EdgeCommits {
     /// The stored fork point.
     pub base: Sha,
-    /// The current HEAD.
+    /// The child tip.
     pub tip: Sha,
+    /// The commits after the fork point on the parent.
+    pub behind: Vec<Sha>,
+    /// The commits after the fork point on the child.
+    pub ahead: Vec<Sha>,
 }
 
-impl CommitRange {
-    /// Returns the Git range for log and diff.
-    pub fn git_spec(&self) -> String {
+impl EdgeCommits {
+    /// Returns the Git range for the combined child diff.
+    pub fn diff_spec(&self) -> String {
         format!("{}..{}", self.base.sha(), self.tip.sha())
     }
+}
+
+/// The commit relation on a workspace's parent edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EdgeRelation {
+    /// The fork point is in both histories.
+    Known(EdgeCommits),
+    /// The fork point is missing from this workspace's history.
+    Unknown {
+        /// The workspace whose history lacks the fork point.
+        workspace: String,
+    },
 }
 
 /// Whether the stored anchor of a workspace still agrees with the tip of its parent.
@@ -55,10 +71,8 @@ pub enum ParentStatus {
 pub struct ParentData {
     /// The name of the parent workspace.
     pub name: String,
-    /// The commits on the tip of the parent that the child does not have yet.
-    pub commits_behind: usize,
-    /// The commits on the child that the tip of the parent does not have yet.
-    pub commits_ahead: usize,
+    /// The commit relation on the parent edge.
+    pub relation: EdgeRelation,
     /// Whether the parent rewrote the history below the branch point.
     pub rewritten: bool,
     /// The stored anchor that a rebase replays from, while the anchor is still on the line of this
@@ -294,30 +308,6 @@ impl Workspace {
             .and_then(|ws| ws.parent.clone())
     }
 
-    /// Selects commits from the stored fork point to HEAD.
-    pub fn commits_range(&self, meta: &ProjectMeta) -> Result<CommitRange> {
-        let edge = self
-            .parent_edge(meta)
-            .ok_or_else(|| Error::NoParentForkPoint(self.name().to_string()))?;
-        let worktree = self.worktree()?;
-        let tip = worktree.head()?.commit();
-        if !worktree.is_ancestor(&edge.base, &tip)? {
-            return Err(Error::ForkPointOutsideHistory(self.name().to_string()));
-        }
-        Ok(CommitRange {
-            base: edge.base,
-            tip,
-        })
-    }
-
-    /// Returns commits since the stored fork point in Git log order.
-    pub fn commits(&self, meta: &ProjectMeta) -> Result<Vec<Sha>> {
-        let range = self.commits_range(meta)?;
-        let mut commits = self.worktree()?.list_revisions(&range.base, &range.tip)?;
-        commits.reverse();
-        Ok(commits)
-    }
-
     /// The name of the parent workspace from the metadata, when the workspace has a parent.
     pub fn parent_name(&self, meta: &ProjectMeta) -> Option<String> {
         self.parent_edge(meta).map(|parent| parent.name)
@@ -445,7 +435,7 @@ impl Workspace {
             let worktree = self.worktree()?;
             let onto_sha = onto_head.sha();
             let branch_point = branch_point.as_ref().map(|sha| sha.sha());
-            let mut rebase_args = vec!["--empty=drop"];
+            let mut rebase_args = vec!["--rebase-merges", "--reapply-cherry-picks", "--empty=keep"];
             if io.interactive {
                 rebase_args.push("--interactive");
             }
@@ -526,6 +516,40 @@ impl Workspace {
             .collect())
     }
 
+    /// Reads the commit relation on the stored parent edge.
+    /// Returns `None` for a root and `Unknown` if either history lacks the fork point.
+    pub fn edge(&self, meta: &ProjectMeta) -> Result<Option<EdgeRelation>> {
+        let Some(edge) = self.parent_edge(meta) else {
+            return Ok(None);
+        };
+        let parent =
+            Workspace::get(self.project(), &edge.name).ok_or_else(|| Error::DanglingParent {
+                workspace: self.name().to_string(),
+                parent: edge.name.clone(),
+            })?;
+        let worktree = self.worktree()?;
+        let head = worktree.head()?;
+        if !worktree.is_ancestor(&edge.base, &head)? {
+            return Ok(Some(EdgeRelation::Unknown {
+                workspace: self.name().to_string(),
+            }));
+        }
+        let parent_head = parent.worktree()?.head()?;
+        if !worktree.is_ancestor(&edge.base, &parent_head)? {
+            return Ok(Some(EdgeRelation::Unknown {
+                workspace: parent.name().to_string(),
+            }));
+        }
+        let behind = worktree.list_revisions(&edge.base, &parent_head)?;
+        let ahead = worktree.list_revisions(&edge.base, &head)?;
+        Ok(Some(EdgeRelation::Known(EdgeCommits {
+            base: edge.base,
+            tip: head.commit(),
+            behind,
+            ahead,
+        })))
+    }
+
     /// Takes a snapshot of the git status of this workspace, and reads from `meta` how its stack
     /// relates to its parent, which is the commit counts and the rewrite state.
     pub fn info(&self, meta: &ProjectMeta) -> Result<WorkspaceInfo> {
@@ -535,15 +559,20 @@ impl Workspace {
         let remote = worktree.upstream_status()?;
         let operation = worktree.operation_in_progress();
 
-        let parent = match self
-            .parent_edge(meta)
-            .and_then(|edge| Workspace::get(self.project(), &edge.name).map(|ws| (edge, ws)))
-        {
-            Some((edge, parent_workspace)) => {
+        let parent = match self.parent_edge(meta) {
+            Some(edge) => {
+                let parent_workspace =
+                    Workspace::get(self.project(), &edge.name).ok_or_else(|| {
+                        Error::DanglingParent {
+                            workspace: self.name().to_string(),
+                            parent: edge.name.clone(),
+                        }
+                    })?;
                 let parent_worktree = parent_workspace.worktree()?;
                 let parent_head = parent_worktree.head()?;
-                let commits_behind = parent_worktree.count_unique_revisions(&head, &parent_head)?;
-                let commits_ahead = parent_worktree.count_unique_revisions(&parent_head, &head)?;
+                let relation = self
+                    .edge(meta)?
+                    .ok_or_else(|| Error::NoParentForkPoint(self.name().to_string()))?;
                 let rewritten = matches!(
                     classify_parent_status(&worktree, &edge.base, &parent_head)?,
                     ParentStatus::Rewritten { .. }
@@ -553,8 +582,7 @@ impl Workspace {
                     .then_some(edge.base);
                 Some(ParentData {
                     name: parent_workspace.name().to_string(),
-                    commits_behind,
-                    commits_ahead,
+                    relation,
                     rewritten,
                     replay_base,
                 })
@@ -1433,7 +1461,7 @@ mod tests {
     }
 
     #[test]
-    fn commits_follow_the_stored_fork_point_after_parent_advances() {
+    fn edge_commits_follow_the_stored_fork_point_after_parent_advances() {
         let (_dir, parent, child, fork) = parent_child();
         let first = rev(&child.path(), "HEAD");
         commit(&child.path(), "a\nb\nchild\nnext\n", "next");
@@ -1441,34 +1469,316 @@ mod tests {
         commit(&parent.path(), "a\nb\nparent\n", "parent advance");
 
         let meta = meta_with_edge(fork);
-        let range = child.commits_range(&meta).unwrap();
-        assert_eq!(range.base, fork);
-        assert_eq!(range.tip, second);
+        let EdgeRelation::Known(edge) = child.edge(&meta).unwrap().unwrap() else {
+            panic!("expected a known edge");
+        };
+        assert_eq!(edge.base, fork);
+        assert_eq!(edge.tip, second);
         assert_eq!(
-            range.git_spec(),
+            edge.diff_spec(),
             format!("{}..{}", fork.sha(), second.sha())
         );
-        assert_eq!(child.commits(&meta).unwrap(), vec![second, first]);
+        assert_eq!(edge.ahead, vec![first, second]);
     }
 
     #[test]
-    fn commits_reject_a_root_or_a_stale_fork_point() {
+    fn cherry_pick_keeps_a_commit_with_a_matching_patch() {
+        let (_dir, parent, child, _fork) = parent_child();
+        let child_head = child.worktree().unwrap().head().unwrap();
+        commit(&parent.path(), "a\nb\nchild\n", "matching patch");
+        let parent_worktree = parent.worktree().unwrap();
+        let before = parent_worktree.head().unwrap();
+        let lock = parent.project().lock("test").unwrap();
+        let run = parent_worktree
+            .cherry_pick_commits_captured(&lock, &[child_head])
+            .unwrap();
+        assert!(run.status.success());
+        let after = parent_worktree.head().unwrap();
+        assert_eq!(
+            parent_worktree
+                .list_revisions(&before, &after)
+                .unwrap()
+                .len(),
+            1
+        );
+        git(
+            &parent.path(),
+            &["diff", "--quiet", &before.sha(), &after.sha()],
+        );
+    }
+
+    #[test]
+    fn cherry_pick_replays_linear_and_merge_commits_on_the_edge() {
+        let (_dir, parent, child, fork) = parent_child();
+        std::fs::write(parent.path().join("parent.txt"), "parent\n").unwrap();
+        git(&parent.path(), &["add", "parent.txt"]);
+        git(&parent.path(), &["commit", "-q", "-m", "parent change"]);
+        let parent_head = parent.worktree().unwrap().head().unwrap();
+        git(
+            &child.path(),
+            &["merge", "--no-ff", &parent_head.sha(), "-m", "inherited"],
+        );
+        let meta = meta_with_edge(fork);
+        let EdgeRelation::Known(edge) = child.edge(&meta).unwrap().unwrap() else {
+            panic!("expected a known edge");
+        };
+        assert_eq!(edge.ahead.len(), 3);
+        let wt = parent.worktree().unwrap();
+        let before = wt.head().unwrap();
+        let lock = parent.project().lock("test").unwrap();
+        let run = wt.cherry_pick_commits_captured(&lock, &edge.ahead).unwrap();
+        assert!(run.status.success());
+        assert_eq!(
+            wt.list_revisions(&before, &wt.head().unwrap())
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn squash_stages_linear_and_merge_commits_on_the_edge() {
+        let (_dir, parent, child, fork) = parent_child();
+        std::fs::write(parent.path().join("parent.txt"), "parent\n").unwrap();
+        git(&parent.path(), &["add", "parent.txt"]);
+        git(&parent.path(), &["commit", "-q", "-m", "parent change"]);
+        let parent_head = parent.worktree().unwrap().head().unwrap();
+        git(
+            &child.path(),
+            &["merge", "--no-ff", &parent_head.sha(), "-m", "inherited"],
+        );
+        let meta = meta_with_edge(fork);
+        let EdgeRelation::Known(edge) = child.edge(&meta).unwrap().unwrap() else {
+            panic!("expected a known edge");
+        };
+        let wt = parent.worktree().unwrap();
+        let before = wt.head().unwrap();
+        let lock = parent.project().lock("test").unwrap();
+        let run = wt.stage_commits_captured(&lock, &edge.ahead).unwrap();
+        assert!(run.status.success());
+        assert_eq!(wt.head().unwrap(), before);
+        assert!(!wt.status().unwrap().index.is_empty());
+    }
+
+    #[test]
+    fn squash_stages_a_commit_with_a_matching_patch() {
+        let (_dir, parent, child, _fork) = parent_child();
+        let child_head = child.worktree().unwrap().head().unwrap();
+        commit(&parent.path(), "a\nb\nchild\n", "matching patch");
+        let parent_worktree = parent.worktree().unwrap();
+        let before = parent_worktree.head().unwrap();
+        let lock = parent.project().lock("test").unwrap();
+        let run = parent_worktree
+            .stage_commits_captured(&lock, &[child_head])
+            .unwrap();
+        assert!(run.status.success());
+        assert_eq!(parent_worktree.head().unwrap(), before);
+        assert!(parent_worktree.status().unwrap().index.is_empty());
+    }
+
+    #[test]
+    fn rebase_keeps_a_commit_with_a_matching_patch() {
+        let (_dir, parent, child, fork) = parent_child();
+        commit(&parent.path(), "a\nb\nchild\n", "matching patch");
+        let parent_head = parent.worktree().unwrap().head().unwrap();
+        let lock = child.project().lock("test").unwrap();
+        child
+            .rebase_onto(
+                &lock,
+                &parent,
+                &parent_head,
+                &RebasePlan::Replay {
+                    branch_point: Some(fork),
+                },
+                RebaseIo {
+                    interactive: false,
+                    quiet: true,
+                    on_output: None,
+                },
+            )
+            .unwrap();
+        let child_worktree = child.worktree().unwrap();
+        let child_head = child_worktree.head().unwrap();
+        assert_eq!(
+            child_worktree
+                .list_revisions(&parent_head, &child_head)
+                .unwrap()
+                .len(),
+            1
+        );
+        git(
+            &child.path(),
+            &["diff", "--quiet", &parent_head.sha(), &child_head.sha()],
+        );
+    }
+
+    #[test]
+    fn rebase_replays_a_merge_commit_on_the_edge() {
+        let (_dir, parent, child, fork) = parent_child();
+        let sibling_path = parent.project().worktrees_path().join("sibling");
+        git(
+            &parent.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "sibling",
+                sibling_path.to_str().unwrap(),
+                &fork.sha(),
+            ],
+        );
+        std::fs::write(sibling_path.join("sibling.txt"), "sibling\n").unwrap();
+        git(&sibling_path, &["add", "sibling.txt"]);
+        git(&sibling_path, &["commit", "-q", "-m", "sibling change"]);
+        let sibling_head = rev(&sibling_path, "HEAD");
+        git(
+            &child.path(),
+            &[
+                "merge",
+                "--no-ff",
+                &sibling_head.sha(),
+                "-m",
+                "merged sibling",
+            ],
+        );
+        std::fs::write(parent.path().join("parent.txt"), "parent\n").unwrap();
+        git(&parent.path(), &["add", "parent.txt"]);
+        git(&parent.path(), &["commit", "-q", "-m", "parent change"]);
+        let meta = meta_with_edge(fork);
+        let EdgeRelation::Known(before) = child.edge(&meta).unwrap().unwrap() else {
+            panic!("expected a known edge");
+        };
+        assert_eq!(before.ahead.len(), 3);
+        let wt = child.worktree().unwrap();
+        let parent_head = parent.worktree().unwrap().head().unwrap();
+        let head = wt.head().unwrap();
+        let plan = child
+            .plan_rebase(
+                &wt,
+                &meta,
+                &parent,
+                &parent_head,
+                &head,
+                RebaseMode::default(),
+            )
+            .unwrap();
+        let lock = child.project().lock("test").unwrap();
+        child
+            .rebase_onto(
+                &lock,
+                &parent,
+                &parent_head,
+                &plan,
+                RebaseIo {
+                    interactive: false,
+                    quiet: true,
+                    on_output: None,
+                },
+            )
+            .unwrap();
+        let updated = child.project().metadata().read().unwrap();
+        let EdgeRelation::Known(after) = child.edge(&updated).unwrap().unwrap() else {
+            panic!("expected a known edge");
+        };
+        assert_eq!(after.ahead.len(), before.ahead.len());
+        assert!(
+            git2::Repository::open(child.path())
+                .unwrap()
+                .find_commit(git2::Oid::from_str(&after.tip.sha()).unwrap())
+                .unwrap()
+                .parent_count()
+                > 1
+        );
+    }
+
+    #[test]
+    fn rebase_replays_commits_inherited_from_the_parent() {
+        let (_dir, parent, child, fork) = parent_child();
+        std::fs::write(parent.path().join("inherited.txt"), "inherited\n").unwrap();
+        git(&parent.path(), &["add", "inherited.txt"]);
+        git(&parent.path(), &["commit", "-q", "-m", "inherited change"]);
+        let inherited = rev(&parent.path(), "HEAD");
+        git(
+            &child.path(),
+            &["merge", "--no-ff", &inherited.sha(), "-m", "merged parent"],
+        );
+        std::fs::write(parent.path().join("next.txt"), "next\n").unwrap();
+        git(&parent.path(), &["add", "next.txt"]);
+        git(&parent.path(), &["commit", "-q", "-m", "next change"]);
+        let meta = meta_with_edge(fork);
+        let EdgeRelation::Known(before) = child.edge(&meta).unwrap().unwrap() else {
+            panic!("expected a known edge");
+        };
+        assert_eq!(before.ahead.len(), 3);
+        let wt = child.worktree().unwrap();
+        let parent_head = parent.worktree().unwrap().head().unwrap();
+        let head = wt.head().unwrap();
+        let plan = child
+            .plan_rebase(
+                &wt,
+                &meta,
+                &parent,
+                &parent_head,
+                &head,
+                RebaseMode::default(),
+            )
+            .unwrap();
+        let lock = child.project().lock("test").unwrap();
+        child
+            .rebase_onto(
+                &lock,
+                &parent,
+                &parent_head,
+                &plan,
+                RebaseIo {
+                    interactive: false,
+                    quiet: true,
+                    on_output: None,
+                },
+            )
+            .unwrap();
+        let updated = child.project().metadata().read().unwrap();
+        let EdgeRelation::Known(after) = child.edge(&updated).unwrap().unwrap() else {
+            panic!("expected a known edge");
+        };
+        assert_eq!(after.ahead.len(), before.ahead.len());
+    }
+
+    #[test]
+    fn edge_distinguishes_root_from_unknown_fork_point() {
         let (_dir, parent, child, fork) = parent_child();
         let meta = meta_with_edge(fork);
-        assert!(matches!(
-            parent.commits(&meta),
-            Err(Error::NoParentForkPoint(_))
-        ));
+        assert_eq!(parent.edge(&meta).unwrap(), None);
 
         git(&child.path(), &["checkout", "-q", "--orphan", "unrelated"]);
         commit(&child.path(), "unrelated\n", "unrelated");
+        assert_eq!(
+            child.edge(&meta).unwrap(),
+            Some(EdgeRelation::Unknown {
+                workspace: "child".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_missing_parent_is_not_a_root_or_an_unknown_edge() {
+        let (_dir, _parent, child, fork) = parent_child();
+        let mut meta = meta_with_edge(fork);
+        meta.workspaces
+            .get_mut("child")
+            .unwrap()
+            .parent
+            .as_mut()
+            .unwrap()
+            .name = "missing".to_string();
         assert!(matches!(
-            child.commits_range(&meta),
-            Err(Error::ForkPointOutsideHistory(_))
+            child.edge(&meta),
+            Err(Error::DanglingParent { .. })
         ));
         assert!(matches!(
-            child.commits(&meta),
-            Err(Error::ForkPointOutsideHistory(_))
+            child.info(&meta),
+            Err(Error::DanglingParent { .. })
         ));
     }
 
@@ -1508,6 +1818,16 @@ mod tests {
             ParentStatus::Rewritten { dropped } => assert_eq!(dropped, vec![fork]),
             other => panic!("expected Rewritten, got {other:?}"),
         }
+        assert_eq!(
+            child_ws.edge(&meta).unwrap(),
+            Some(EdgeRelation::Unknown {
+                workspace: "parent".to_string(),
+            })
+        );
+        let info = child_ws.info(&meta).unwrap();
+        let parent = info.parent.unwrap();
+        assert!(matches!(parent.relation, EdgeRelation::Unknown { .. }));
+        assert_eq!(parent.replay_base, Some(fork));
     }
 
     #[test]
@@ -2358,6 +2678,13 @@ mod tests {
         commit(&parent_ws.path(), "a\nb\nc\n", "advance");
         let meta = meta_with_edge(fork.clone());
 
+        let EdgeRelation::Known(commits) = child_ws.edge(&meta).unwrap().unwrap() else {
+            panic!("expected a known edge");
+        };
+        assert_eq!(commits.behind, vec![rev(&parent_ws.path(), "HEAD")]);
+        assert_eq!(commits.ahead, vec![rev(&child_ws.path(), "HEAD")]);
+        assert_eq!(parent_ws.edge(&meta).unwrap(), None);
+
         let info = child_ws.info(&meta).unwrap();
 
         assert_eq!(info.parent.unwrap().replay_base, Some(fork));
@@ -2380,9 +2707,17 @@ mod tests {
         );
         let meta = meta_with_edge(fork);
 
+        assert_eq!(
+            child_ws.edge(&meta).unwrap(),
+            Some(EdgeRelation::Unknown {
+                workspace: "child".to_string(),
+            })
+        );
         let info = child_ws.info(&meta).unwrap();
 
-        assert_eq!(info.parent.unwrap().replay_base, None);
+        let parent = info.parent.unwrap();
+        assert_eq!(parent.replay_base, None);
+        assert!(matches!(parent.relation, EdgeRelation::Unknown { .. }));
     }
 
     #[test]
