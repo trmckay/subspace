@@ -35,7 +35,7 @@ fn commit(path: &Path, file: &str, content: &str, subject: &str) {
 }
 
 #[test]
-fn diff_and_log_compare_from_merge_base_without_patch_filtering() {
+fn edge_commits_count_matching_patches_and_inherited_commits() {
     let dir = TempDir::new().unwrap();
     let run_result = |args: &[&str]| -> (bool, Value) {
         let workspace = args
@@ -80,6 +80,10 @@ fn diff_and_log_compare_from_merge_base_without_patch_filtering() {
     commit(&child, "same", "same\n", "child patch");
     commit(&parent, "parent", "parent\n", "parent");
     commit(&child, "child", "child\n", "child");
+
+    let status = run(&["-P", "p", "-w", "child", "show"]);
+    assert_eq!(status["parent"]["commits_behind"], 2);
+    assert_eq!(status["parent"]["commits_ahead"], 2);
 
     for range in ["--parent", "main..child", "main...child"] {
         let diff = run(&["-P", "p", "-w", "child", "diff", range, "--name-only"]);
@@ -150,9 +154,48 @@ fn diff_and_log_compare_from_merge_base_without_patch_filtering() {
         ],
     );
     let compared = run(&["-P", "p", "-w", "child", "log", "--parent", "--format=%s"]);
-    assert_eq!(compared["stdout"], "");
+    assert_eq!(compared["stdout"], own["stdout"]);
     let own_after_merge = run(&["-P", "p", "-w", "child", "commits", "--", "--format=%s"]);
     assert_eq!(own_after_merge["stdout"], own["stdout"]);
+    assert_eq!(compared["range"], own_after_merge["range"]);
+    assert_eq!(own_after_merge["range"], own["range"]);
+    let status = run(&["-P", "p", "-w", "child", "show"]);
+    assert_eq!(status["parent"]["commits_behind"], 5);
+    assert_eq!(status["parent"]["commits_ahead"], 2);
+
+    git(&child, &["merge", "--ff-only", "main"]);
+    let status = run(&["-P", "p", "-w", "child", "show"]);
+    assert_eq!(status["parent"]["commits_behind"], 5);
+    assert_eq!(status["parent"]["commits_ahead"], 5);
+
+    run(&["-P", "p", "-w", "main", "branch", "grandchild"]);
+    let grandchild = project.join("worktrees/grandchild");
+    git(&parent, &["reset", "--hard", "HEAD~1"]);
+    let status = run(&["-P", "p", "-w", "grandchild", "show"]);
+    assert!(status["parent"]["commits_behind"].is_null());
+    assert!(status["parent"]["commits_ahead"].is_null());
+    assert!(!status["parent"]["replay_base"].is_null());
+    let (ok, error) = run_result(&["-P", "p", "-w", "grandchild", "log", "--parent"]);
+    assert!(!ok);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("main fork point")
+    );
+
+    git(&grandchild, &["reset", "--hard", "HEAD~1"]);
+    let status = run(&["-P", "p", "-w", "grandchild", "show"]);
+    assert!(status["parent"]["commits_behind"].is_null());
+    assert!(status["parent"]["commits_ahead"].is_null());
+    let (ok, error) = run_result(&["-P", "p", "-w", "grandchild", "log", "--parent"]);
+    assert!(!ok);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("fork point is not in its history")
+    );
 
     git(&child, &["checkout", "--", "child"]);
     git(&child, &["checkout", "--orphan", "unrelated"]);

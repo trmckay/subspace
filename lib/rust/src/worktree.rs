@@ -228,32 +228,6 @@ impl Worktree {
         Ok(GitStatus { index, worktree })
     }
 
-    /// Returns the number of commits reachable from `tip` but not from `base`. Drops any whose
-    /// patches are already present on `base` (cherry-pick equivalents).
-    pub fn count_unique_revisions(
-        &self,
-        base: &impl Revision,
-        tip: &impl Revision,
-    ) -> Result<usize> {
-        let base_sha = base.sha();
-        let tip_sha = tip.sha();
-        let output = git_command()
-            .arg("-C")
-            .arg(&self.path)
-            .args(["rev-list", "--count", "--cherry-pick", "--right-only"])
-            .arg(format!("{base_sha}...{tip_sha}"))
-            .output()?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(crate::error::Error::Command(stderr.trim().to_string()));
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let count = stdout.trim().parse().map_err(|e| {
-            crate::error::Error::Command(format!("failed to parse rev-list count: {e}"))
-        })?;
-        Ok(count)
-    }
-
     /// Returns whether `ancestor` is an ancestor of `descendant` (`git merge-base --is-ancestor`).
     /// Equal revisions count as ancestors.
     pub fn is_ancestor(
@@ -617,8 +591,6 @@ impl Worktree {
             .collect()
     }
 
-    /// Lists commits reachable from `tip` but not from `base`. Drops any whose patches are already
-    /// present on `base` (cherry-pick equivalents).
     /// Lists paths tracked by a revision, in Git's name-only order.
     pub fn tracked_paths(&self, revision: &impl Revision) -> Result<Vec<String>> {
         let output = git_command()
@@ -676,36 +648,6 @@ impl Worktree {
             .collect())
     }
 
-    /// Lists revisions that are unique to the tip, in replay order.
-    pub fn list_unique_revisions(
-        &self,
-        base: &impl Revision,
-        tip: &impl Revision,
-    ) -> Result<Vec<Sha>> {
-        let base_sha = base.sha();
-        let tip_sha = tip.sha();
-        let output = git_command()
-            .arg("-C")
-            .arg(&self.path)
-            .args(["rev-list", "--reverse", "--cherry-pick", "--right-only"])
-            .arg(format!("{base_sha}...{tip_sha}"))
-            .output()?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(crate::error::Error::Command(stderr.trim().to_string()));
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let trimmed = stdout.trim();
-        if trimmed.is_empty() {
-            Ok(Vec::new())
-        } else {
-            trimmed
-                .split_whitespace()
-                .map(|s| Ok(Sha::new(git2::Oid::from_str(s)?)))
-                .collect()
-        }
-    }
-
     /// Cherry-picks a sequence of commits onto the current branch.
     pub fn cherry_pick_commits(
         &self,
@@ -714,7 +656,8 @@ impl Worktree {
         settings: ClientSettings,
     ) -> Result<()> {
         let shas: Vec<String> = commits.iter().map(|c| c.sha()).collect();
-        let args: Vec<&str> = std::iter::once("cherry-pick")
+        let args: Vec<&str> = ["cherry-pick", "--keep-redundant-commits", "-m", "1"]
+            .into_iter()
             .chain(shas.iter().map(String::as_str))
             .collect();
         git_run_inherit(&self.path, &args, settings)
@@ -728,7 +671,8 @@ impl Worktree {
         commits: &[impl Revision],
     ) -> Result<CapturedGit> {
         let shas: Vec<String> = commits.iter().map(|c| c.sha()).collect();
-        let args: Vec<&str> = std::iter::once("cherry-pick")
+        let args: Vec<&str> = ["cherry-pick", "--keep-redundant-commits", "-m", "1"]
+            .into_iter()
             .chain(shas.iter().map(String::as_str))
             .collect();
         git_run_capture(&self.path, &args)
@@ -743,9 +687,15 @@ impl Worktree {
         let shas: Vec<String> = commits.iter().map(|c| c.sha()).collect();
         git_run_capture(
             &self.path,
-            std::iter::once("cherry-pick")
-                .chain(std::iter::once("--no-commit"))
-                .chain(shas.iter().map(String::as_str)),
+            [
+                "cherry-pick",
+                "--no-commit",
+                "--keep-redundant-commits",
+                "-m",
+                "1",
+            ]
+            .into_iter()
+            .chain(shas.iter().map(String::as_str)),
         )
     }
 
@@ -893,7 +843,7 @@ impl Worktree {
         _lock: &ProjectLock,
         message: &str,
     ) -> Result<CapturedGit> {
-        git_run_capture(&self.path, ["commit", "-m", message])
+        git_run_capture(&self.path, ["commit", "--allow-empty", "-m", message])
     }
 
     /// Creates a commit with Git's editor and sends its output to the terminal.
@@ -902,7 +852,7 @@ impl Worktree {
         Ok(git_command()
             .arg("-C")
             .arg(&self.path)
-            .arg("commit")
+            .args(["commit", "--allow-empty"])
             .stdin(Stdio::inherit())
             .stdout(Stdio::from(terminal))
             .stderr(Stdio::inherit())

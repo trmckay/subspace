@@ -1,6 +1,7 @@
 use subspace::{
-    git::{GitFileStatus, GitStatus},
+    git::GitFileStatus,
     tree::Tree,
+    workspace::{EdgeRelation, WorkspaceInfo},
     worktree::InProgressOperation,
 };
 
@@ -21,19 +22,6 @@ pub fn ansi(color: Color, s: &str, use_color: bool) -> String {
     }
 }
 
-/// Commit counts relative to a workspace's parent.
-pub struct ParentInfo {
-    pub commits_behind: usize,
-    pub commits_ahead: usize,
-}
-
-/// The status fields in a workspace row.
-pub struct WorkspaceLabel<'a> {
-    pub git_status: &'a GitStatus,
-    pub parent: Option<ParentInfo>,
-    pub operation: Option<InProgressOperation>,
-}
-
 fn op_token(op: &InProgressOperation) -> String {
     match op {
         InProgressOperation::Rebase { steps: Some(s) } => format!("REBASE {}/{}", s.done, s.total),
@@ -45,24 +33,21 @@ fn op_token(op: &InProgressOperation) -> String {
 }
 
 /// Formats a tree row with labeled commit and file counts.
-pub fn format_tree_workspace(name: &str, label: &WorkspaceLabel<'_>, color: bool) -> String {
+pub fn format_tree_workspace(name: &str, info: &WorkspaceInfo, color: bool) -> String {
     let mut parts = vec![name.to_string()];
     let mut groups = Vec::new();
-    if let Some(parent) = &label.parent {
+    if let Some(parent) = &info.parent {
         let mut counts = Vec::new();
-        if parent.commits_behind > 0 {
-            counts.push(ansi(
-                Color::Red,
-                &format!("-{}", parent.commits_behind),
-                color,
-            ));
-        }
-        if parent.commits_ahead > 0 {
-            counts.push(ansi(
-                Color::Green,
-                &format!("+{}", parent.commits_ahead),
-                color,
-            ));
+        match &parent.relation {
+            EdgeRelation::Known(edge) => {
+                if !edge.behind.is_empty() {
+                    counts.push(ansi(Color::Red, &format!("-{}", edge.behind.len()), color));
+                }
+                if !edge.ahead.is_empty() {
+                    counts.push(ansi(Color::Green, &format!("+{}", edge.ahead.len()), color));
+                }
+            }
+            EdgeRelation::Unknown { .. } => counts.push(ansi(Color::Red, "?", color)),
         }
         if !counts.is_empty() {
             groups.push(format!(
@@ -73,7 +58,7 @@ pub fn format_tree_workspace(name: &str, label: &WorkspaceLabel<'_>, color: bool
         }
     }
 
-    let counts = label.git_status.all_counts();
+    let counts = info.git_status.all_counts();
     let modified = counts.get(&GitFileStatus::Modified).copied().unwrap_or(0)
         + counts.get(&GitFileStatus::Renamed).copied().unwrap_or(0);
     let mut files = Vec::new();
@@ -119,7 +104,7 @@ pub fn format_tree_workspace(name: &str, label: &WorkspaceLabel<'_>, color: bool
             ansi(Color::Dim, ")", color)
         ));
     }
-    if let Some(op) = &label.operation {
+    if let Some(op) = &info.operation {
         parts.push(ansi(Color::Red, &op_token(op), color));
     }
     parts.join(" ")
@@ -137,11 +122,11 @@ fn file_status_name(status: GitFileStatus) -> &'static str {
 }
 
 /// Formats a workspace summary with every staged and unstaged path.
-pub fn format_workspace_details(name: &str, label: &WorkspaceLabel<'_>, color: bool) -> String {
-    let mut lines = vec![format_tree_workspace(name, label, color)];
+pub fn format_workspace_details(name: &str, info: &WorkspaceInfo, color: bool) -> String {
+    let mut lines = vec![format_tree_workspace(name, info, color)];
     for (kind, entries) in [
-        ("staged", &label.git_status.index),
-        ("unstaged", &label.git_status.worktree),
+        ("staged", &info.git_status.index),
+        ("unstaged", &info.git_status.worktree),
     ] {
         if entries.is_empty() {
             continue;
@@ -162,7 +147,32 @@ pub fn format_workspace_details(name: &str, label: &WorkspaceLabel<'_>, color: b
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use subspace::worktree::RebaseSteps;
+    use subspace::{
+        git::GitStatus,
+        revision::Sha,
+        workspace::{EdgeCommits, ParentData},
+        worktree::RebaseSteps,
+    };
+
+    fn parent(commits: Option<(usize, usize)>) -> ParentData {
+        let sha = Sha::from_hex("0123456789012345678901234567890123456789").unwrap();
+        ParentData {
+            name: "root".to_string(),
+            relation: match commits {
+                Some((behind, ahead)) => EdgeRelation::Known(EdgeCommits {
+                    base: sha,
+                    tip: sha,
+                    behind: vec![sha; behind],
+                    ahead: vec![sha; ahead],
+                }),
+                None => EdgeRelation::Unknown {
+                    workspace: "root".to_string(),
+                },
+            },
+            rewritten: false,
+            replay_base: commits.map(|_| sha),
+        }
+    }
 
     #[test]
     fn tree_row_labels_commit_and_file_counts() {
@@ -178,21 +188,19 @@ mod tests {
                 (PathBuf::from("f"), GitFileStatus::Unmerged),
             ],
         };
-        let label = WorkspaceLabel {
-            git_status: &status,
-            parent: Some(ParentInfo {
-                commits_behind: 2,
-                commits_ahead: 3,
-            }),
+        let info = WorkspaceInfo {
+            git_status: status,
+            parent: Some(parent(Some((2, 3)))),
+            remote: None,
             operation: Some(InProgressOperation::Rebase {
                 steps: Some(RebaseSteps { done: 1, total: 7 }),
             }),
         };
         assert_eq!(
-            format_tree_workspace("child", &label, false),
+            format_tree_workspace("child", &info, false),
             "child (commits: -2/+3, changes: ~2/-1/+1/?1/!1) REBASE 1/7"
         );
-        let colored = format_tree_workspace("child", &label, true);
+        let colored = format_tree_workspace("child", &info, true);
         assert!(colored.contains("\x1b[90mcommits: \x1b[0m"));
         assert!(colored.contains("\x1b[90mchanges: \x1b[0m"));
         assert!(colored.contains("\x1b[31m-2\x1b[0m"));
@@ -203,36 +211,30 @@ mod tests {
 
     #[test]
     fn tree_row_omits_empty_count_groups() {
-        let status = GitStatus::default();
-        let root = WorkspaceLabel {
-            git_status: &status,
+        let mut info = WorkspaceInfo {
+            git_status: GitStatus::default(),
             parent: None,
+            remote: None,
             operation: None,
         };
-        assert_eq!(format_tree_workspace("root", &root, false), "root");
-        let child = WorkspaceLabel {
-            git_status: &status,
-            parent: Some(ParentInfo {
-                commits_behind: 0,
-                commits_ahead: 1,
-            }),
-            operation: None,
-        };
+        assert_eq!(format_tree_workspace("root", &info, false), "root");
+        info.parent = Some(parent(Some((0, 1))));
         assert_eq!(
-            format_tree_workspace("child", &child, false),
+            format_tree_workspace("child", &info, false),
             "child (commits: +1)"
         );
-        let files_only = GitStatus {
-            index: vec![(PathBuf::from("a"), GitFileStatus::Added)],
-            worktree: vec![],
-        };
-        let root = WorkspaceLabel {
-            git_status: &files_only,
-            parent: None,
-            operation: None,
-        };
+        info.parent = Some(parent(None));
         assert_eq!(
-            format_tree_workspace("root", &root, false),
+            format_tree_workspace("stale", &info, false),
+            "stale (commits: ?)"
+        );
+        assert!(format_tree_workspace("stale", &info, true).contains("\x1b[31m?\x1b[0m"));
+        info.parent = None;
+        info.git_status
+            .index
+            .push((PathBuf::from("a"), GitFileStatus::Added));
+        assert_eq!(
+            format_tree_workspace("root", &info, false),
             "root (changes: +1)"
         );
     }

@@ -50,7 +50,7 @@ test("defines every action once and no generic Git action", () => {
 	}
 });
 
-test("selects the stored-fork commit view", () => {
+test("selects the edge commit view", () => {
 	assert.deepEqual(actionArgs({ action: "commits", workspace: "work" }).slice(-1), ["commits"]);
 	assert.deepEqual(actionArgs({ action: "commits", workspace: "work", diff: true }).slice(-2), ["commits", "--diff"]);
 	assert.throws(() => actionArgs({ action: "commits", from: "main" }), /no from field/);

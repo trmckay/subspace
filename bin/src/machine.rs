@@ -13,7 +13,7 @@ use subspace::{
     metadata::ProjectMeta,
     project::Project,
     revision::{Revision, Sha},
-    workspace::{RelinkPlan, RepairPlan, Unrepairable, WorkspaceInfo, WorkspaceTree},
+    workspace::{EdgeRelation, RelinkPlan, RepairPlan, Unrepairable, WorkspaceInfo, WorkspaceTree},
     worktree::InProgressOperation,
 };
 
@@ -354,8 +354,8 @@ pub struct RemoteJson {
 #[derive(Serialize)]
 pub struct ParentJson {
     pub name: String,
-    pub commits_behind: usize,
-    pub commits_ahead: usize,
+    pub commits_behind: Option<usize>,
+    pub commits_ahead: Option<usize>,
     pub rewritten: bool,
     pub replay_base: Option<String>,
 }
@@ -540,8 +540,14 @@ pub fn workspace_json<'a>(
             .and_then(|ws| ws.branch.as_deref()),
         parent: info.parent.as_ref().map(|p| ParentJson {
             name: p.name.clone(),
-            commits_behind: p.commits_behind,
-            commits_ahead: p.commits_ahead,
+            commits_behind: match &p.relation {
+                EdgeRelation::Known(edge) => Some(edge.behind.len()),
+                EdgeRelation::Unknown { .. } => None,
+            },
+            commits_ahead: match &p.relation {
+                EdgeRelation::Known(edge) => Some(edge.ahead.len()),
+                EdgeRelation::Unknown { .. } => None,
+            },
             rewritten: p.rewritten,
             replay_base: p.replay_base.as_ref().map(|sha| sha.sha()),
         }),
