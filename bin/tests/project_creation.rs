@@ -1,5 +1,7 @@
 use std::{fs, path::Path, process::Command};
 
+mod common;
+
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -19,7 +21,7 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> (bool, Value) {
-        let output = Command::new(env!("CARGO_BIN_EXE_subspace"))
+        let output = Command::new(common::subspace_binary())
             .args(["--json", "--no-interactive"])
             .args(args)
             .current_dir(self.dir.path())

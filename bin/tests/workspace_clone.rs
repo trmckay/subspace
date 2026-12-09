@@ -1,5 +1,7 @@
 use std::{fs, path::Path, process::Command};
 
+mod common;
+
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -15,7 +17,7 @@ impl Fixture {
     }
 
     fn run(&self, workspace: Option<&str>, args: &[&str]) -> Value {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_subspace"));
+        let mut command = Command::new(common::subspace_binary());
         command.args(["--json", "--no-interactive"]);
         if let Some(workspace) = workspace {
             command.args(["-P", "p", "-w", workspace]);
