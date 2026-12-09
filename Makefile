@@ -9,6 +9,7 @@ lint: node_modules
 	cargo fmt --all -- --check
 	cargo clippy --locked -- -D warnings
 	npm run lint
+	./node_modules/.bin/prettier --check .github/dependabot.yml
 	bash -n scripts/pre-commit scripts/install-pre-commit
 	shellcheck scripts/pre-commit scripts/install-pre-commit
 
