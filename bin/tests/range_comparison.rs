@@ -1,5 +1,7 @@
 use std::{fs, path::Path, process::Command};
 
+mod common;
+
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -43,7 +45,7 @@ fn diff_and_log_compare_from_merge_base_without_patch_filtering() {
         let directory = workspace
             .map(|name| dir.path().join("p/worktrees").join(name))
             .unwrap_or_else(|| dir.path().to_path_buf());
-        let output = Command::new(env!("CARGO_BIN_EXE_subspace"))
+        let output = Command::new(common::subspace_binary())
             .args(["--json", "--no-interactive"])
             .args(args)
             .current_dir(directory)
