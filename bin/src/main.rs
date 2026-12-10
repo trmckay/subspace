@@ -25,9 +25,9 @@ use subspace::{
     scope::{Context, Scope, TargetScope},
     snapshot,
     workspace::{
-        EdgeCommits, EdgeRelation, RebaseIo, RebaseMode, RebaseOutcome, RelinkPlan, RepairPlan,
-        ReparentPlan, Workspace, WorkspaceTree, apply_relinks, plan_insert_parent, plan_relinks,
-        plan_repair, plan_reparents, require_merge_chains_current, validate_name,
+        RebaseIo, RebaseMode, RebaseOutcome, RelinkPlan, RepairPlan, ReparentPlan, Workspace,
+        WorkspaceTree, apply_relinks, plan_insert_parent, plan_relinks, plan_repair,
+        plan_reparents, require_merge_chains_current, validate_name,
     },
     worktree::{self, InProgressOperation, Worktree},
 };
@@ -3086,14 +3086,21 @@ fn cmd_diff(
     Ok(())
 }
 
-fn required_edge_commits(ws: &Workspace, meta: &ProjectMeta) -> Result<EdgeCommits> {
-    match ws.edge(meta)? {
-        Some(EdgeRelation::Known(commits)) => Ok(commits),
-        Some(EdgeRelation::Unknown { workspace }) => {
-            Err(Error::ForkPointOutsideHistory(workspace).into())
-        }
-        None => Err(Error::NoParentForkPoint(ws.name().to_string()).into()),
+fn required_edge_commits(ws: &Workspace, meta: &ProjectMeta) -> Result<(String, Vec<Sha>)> {
+    let edge = ws
+        .edge(meta)?
+        .ok_or_else(|| Error::NoParentForkPoint(ws.name().to_string()))?;
+    let spec = edge.diff_spec();
+    let Some(ahead) = edge.ahead else {
+        return Err(Error::ForkPointOutsideHistory(ws.name().to_string()).into());
+    };
+    if edge.behind.is_none() {
+        return Err(Error::ForkPointOutsideHistory(
+            ws.parent_name(meta).expect("edge has a parent"),
+        )
+        .into());
     }
+    Ok((spec, ahead))
 }
 
 fn edge_log_args(mut commits: Vec<Sha>) -> Vec<String> {
@@ -3124,8 +3131,8 @@ fn cmd_log(
             bail!("range flag conflicts with positional target: {first}");
         }
         let meta = ws.project().metadata().read()?;
-        let edge = required_edge_commits(ws, &meta)?;
-        (Some(edge.diff_spec()), args, Some(edge.ahead))
+        let (spec, ahead) = required_edge_commits(ws, &meta)?;
+        (Some(spec), args, Some(ahead))
     } else {
         let (rev, extra) = split_target(&ctx, state, range, args)?;
         (rev, extra, None)
@@ -3181,10 +3188,9 @@ fn cmd_commits(
     let (settings, extra) =
         take_passthrough_color(capture_settings(cli, settings, out), out.json(), args);
     let mut git_args = vec![git_color_arg(settings)];
-    let edge = required_edge_commits(ws, &meta)?;
-    let range = edge.diff_spec();
+    let (range, ahead) = required_edge_commits(ws, &meta)?;
     if !diff {
-        git_args.extend(edge_log_args(edge.ahead));
+        git_args.extend(edge_log_args(ahead));
     }
     git_args.extend(extra);
     let command = if diff { "diff" } else { "log" };
@@ -5007,7 +5013,7 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
     use serde_json::json;
-    use subspace::workspace::{Unrepairable, WorkspaceInfo};
+    use subspace::workspace::{EdgeRelation, Unrepairable, WorkspaceInfo};
 
     #[test]
     fn integration_machine_gate_covers_every_integration_command() {
@@ -5429,18 +5435,24 @@ mod tests {
             },
             parent: Some(subspace::workspace::ParentData {
                 name: "root".to_string(),
-                relation: EdgeRelation::Known(EdgeCommits {
+                relation: EdgeRelation {
                     base: Sha::from_hex("0123456789abcdef0123456789abcdef01234567").unwrap(),
                     tip: Sha::from_hex("0123456789abcdef0123456789abcdef01234567").unwrap(),
-                    behind: vec![
-                        Sha::from_hex("0123456789012345678901234567890123456789").unwrap();
+                    behind: Some(vec![
+                        Sha::from_hex(
+                            "0123456789012345678901234567890123456789"
+                        )
+                        .unwrap();
                         2
-                    ],
-                    ahead: vec![
-                        Sha::from_hex("0123456789012345678901234567890123456789").unwrap();
+                    ]),
+                    ahead: Some(vec![
+                        Sha::from_hex(
+                            "0123456789012345678901234567890123456789"
+                        )
+                        .unwrap();
                         3
-                    ],
-                }),
+                    ]),
+                },
                 rewritten: true,
                 replay_base: Some(
                     Sha::from_hex("0123456789abcdef0123456789abcdef01234567").unwrap(),

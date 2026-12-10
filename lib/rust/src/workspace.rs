@@ -20,34 +20,22 @@ use crate::{
 
 /// The fork point, child tip, and commit lists of a workspace's parent edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EdgeCommits {
+pub struct EdgeRelation {
     /// The stored fork point.
     pub base: Sha,
     /// The child tip.
     pub tip: Sha,
-    /// The commits after the fork point on the parent.
-    pub behind: Vec<Sha>,
-    /// The commits after the fork point on the child.
-    pub ahead: Vec<Sha>,
+    /// The parent commits after the fork point, if it remains on the parent.
+    pub behind: Option<Vec<Sha>>,
+    /// The child commits after the fork point, if it remains on the child.
+    pub ahead: Option<Vec<Sha>>,
 }
 
-impl EdgeCommits {
+impl EdgeRelation {
     /// Returns the Git range for the combined child diff.
     pub fn diff_spec(&self) -> String {
         format!("{}..{}", self.base.sha(), self.tip.sha())
     }
-}
-
-/// The commit relation on a workspace's parent edge.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EdgeRelation {
-    /// The fork point is in both histories.
-    Known(EdgeCommits),
-    /// The fork point is missing from this workspace's history.
-    Unknown {
-        /// The workspace whose history lacks the fork point.
-        workspace: String,
-    },
 }
 
 /// Whether the stored anchor of a workspace still agrees with the tip of its parent.
@@ -517,7 +505,7 @@ impl Workspace {
     }
 
     /// Reads the commit relation on the stored parent edge.
-    /// Returns `None` for a root and `Unknown` if either history lacks the fork point.
+    /// Returns `None` for a root. A missing commit list means that history lacks the fork point.
     pub fn edge(&self, meta: &ProjectMeta) -> Result<Option<EdgeRelation>> {
         let Some(edge) = self.parent_edge(meta) else {
             return Ok(None);
@@ -529,25 +517,21 @@ impl Workspace {
             })?;
         let worktree = self.worktree()?;
         let head = worktree.head()?;
-        if !worktree.is_ancestor(&edge.base, &head)? {
-            return Ok(Some(EdgeRelation::Unknown {
-                workspace: self.name().to_string(),
-            }));
-        }
+        let child_has_base = worktree.is_ancestor(&edge.base, &head)?;
         let parent_head = parent.worktree()?.head()?;
-        if !worktree.is_ancestor(&edge.base, &parent_head)? {
-            return Ok(Some(EdgeRelation::Unknown {
-                workspace: parent.name().to_string(),
-            }));
-        }
-        let behind = worktree.list_revisions(&edge.base, &parent_head)?;
-        let ahead = worktree.list_revisions(&edge.base, &head)?;
-        Ok(Some(EdgeRelation::Known(EdgeCommits {
+        let parent_has_base = worktree.is_ancestor(&edge.base, &parent_head)?;
+        let behind = parent_has_base
+            .then(|| worktree.list_revisions(&edge.base, &parent_head))
+            .transpose()?;
+        let ahead = child_has_base
+            .then(|| worktree.list_revisions(&edge.base, &head))
+            .transpose()?;
+        Ok(Some(EdgeRelation {
             base: edge.base,
             tip: head.commit(),
             behind,
             ahead,
-        })))
+        }))
     }
 
     /// Takes a snapshot of the git status of this workspace, and reads from `meta` how its stack
@@ -1469,16 +1453,14 @@ mod tests {
         commit(&parent.path(), "a\nb\nparent\n", "parent advance");
 
         let meta = meta_with_edge(fork);
-        let EdgeRelation::Known(edge) = child.edge(&meta).unwrap().unwrap() else {
-            panic!("expected a known edge");
-        };
+        let edge = child.edge(&meta).unwrap().unwrap();
         assert_eq!(edge.base, fork);
         assert_eq!(edge.tip, second);
         assert_eq!(
             edge.diff_spec(),
             format!("{}..{}", fork.sha(), second.sha())
         );
-        assert_eq!(edge.ahead, vec![first, second]);
+        assert_eq!(edge.ahead, Some(vec![first, second]));
     }
 
     #[test]
@@ -1519,14 +1501,14 @@ mod tests {
             &["merge", "--no-ff", &parent_head.sha(), "-m", "inherited"],
         );
         let meta = meta_with_edge(fork);
-        let EdgeRelation::Known(edge) = child.edge(&meta).unwrap().unwrap() else {
-            panic!("expected a known edge");
-        };
-        assert_eq!(edge.ahead.len(), 3);
+        let edge = child.edge(&meta).unwrap().unwrap();
+        assert_eq!(edge.ahead.as_ref().unwrap().len(), 3);
         let wt = parent.worktree().unwrap();
         let before = wt.head().unwrap();
         let lock = parent.project().lock("test").unwrap();
-        let run = wt.cherry_pick_commits_captured(&lock, &edge.ahead).unwrap();
+        let run = wt
+            .cherry_pick_commits_captured(&lock, edge.ahead.as_ref().unwrap())
+            .unwrap();
         assert!(run.status.success());
         assert_eq!(
             wt.list_revisions(&before, &wt.head().unwrap())
@@ -1548,13 +1530,13 @@ mod tests {
             &["merge", "--no-ff", &parent_head.sha(), "-m", "inherited"],
         );
         let meta = meta_with_edge(fork);
-        let EdgeRelation::Known(edge) = child.edge(&meta).unwrap().unwrap() else {
-            panic!("expected a known edge");
-        };
+        let edge = child.edge(&meta).unwrap().unwrap();
         let wt = parent.worktree().unwrap();
         let before = wt.head().unwrap();
         let lock = parent.project().lock("test").unwrap();
-        let run = wt.stage_commits_captured(&lock, &edge.ahead).unwrap();
+        let run = wt
+            .stage_commits_captured(&lock, edge.ahead.as_ref().unwrap())
+            .unwrap();
         assert!(run.status.success());
         assert_eq!(wt.head().unwrap(), before);
         assert!(!wt.status().unwrap().index.is_empty());
@@ -1646,10 +1628,8 @@ mod tests {
         git(&parent.path(), &["add", "parent.txt"]);
         git(&parent.path(), &["commit", "-q", "-m", "parent change"]);
         let meta = meta_with_edge(fork);
-        let EdgeRelation::Known(before) = child.edge(&meta).unwrap().unwrap() else {
-            panic!("expected a known edge");
-        };
-        assert_eq!(before.ahead.len(), 3);
+        let before = child.edge(&meta).unwrap().unwrap();
+        assert_eq!(before.ahead.as_ref().unwrap().len(), 3);
         let wt = child.worktree().unwrap();
         let parent_head = parent.worktree().unwrap().head().unwrap();
         let head = wt.head().unwrap();
@@ -1678,10 +1658,11 @@ mod tests {
             )
             .unwrap();
         let updated = child.project().metadata().read().unwrap();
-        let EdgeRelation::Known(after) = child.edge(&updated).unwrap().unwrap() else {
-            panic!("expected a known edge");
-        };
-        assert_eq!(after.ahead.len(), before.ahead.len());
+        let after = child.edge(&updated).unwrap().unwrap();
+        assert_eq!(
+            after.ahead.as_ref().unwrap().len(),
+            before.ahead.as_ref().unwrap().len()
+        );
         assert!(
             git2::Repository::open(child.path())
                 .unwrap()
@@ -1707,10 +1688,8 @@ mod tests {
         git(&parent.path(), &["add", "next.txt"]);
         git(&parent.path(), &["commit", "-q", "-m", "next change"]);
         let meta = meta_with_edge(fork);
-        let EdgeRelation::Known(before) = child.edge(&meta).unwrap().unwrap() else {
-            panic!("expected a known edge");
-        };
-        assert_eq!(before.ahead.len(), 3);
+        let before = child.edge(&meta).unwrap().unwrap();
+        assert_eq!(before.ahead.as_ref().unwrap().len(), 3);
         let wt = child.worktree().unwrap();
         let parent_head = parent.worktree().unwrap().head().unwrap();
         let head = wt.head().unwrap();
@@ -1739,10 +1718,11 @@ mod tests {
             )
             .unwrap();
         let updated = child.project().metadata().read().unwrap();
-        let EdgeRelation::Known(after) = child.edge(&updated).unwrap().unwrap() else {
-            panic!("expected a known edge");
-        };
-        assert_eq!(after.ahead.len(), before.ahead.len());
+        let after = child.edge(&updated).unwrap().unwrap();
+        assert_eq!(
+            after.ahead.as_ref().unwrap().len(),
+            before.ahead.as_ref().unwrap().len()
+        );
     }
 
     #[test]
@@ -1755,8 +1735,11 @@ mod tests {
         commit(&child.path(), "unrelated\n", "unrelated");
         assert_eq!(
             child.edge(&meta).unwrap(),
-            Some(EdgeRelation::Unknown {
-                workspace: "child".to_string(),
+            Some(EdgeRelation {
+                base: fork,
+                tip: rev(&child.path(), "HEAD"),
+                behind: Some(vec![]),
+                ahead: None,
             })
         );
     }
@@ -1820,13 +1803,16 @@ mod tests {
         }
         assert_eq!(
             child_ws.edge(&meta).unwrap(),
-            Some(EdgeRelation::Unknown {
-                workspace: "parent".to_string(),
+            Some(EdgeRelation {
+                base: fork,
+                tip: rev(&child_ws.path(), "HEAD"),
+                behind: None,
+                ahead: Some(vec![rev(&child_ws.path(), "HEAD")]),
             })
         );
         let info = child_ws.info(&meta).unwrap();
         let parent = info.parent.unwrap();
-        assert!(matches!(parent.relation, EdgeRelation::Unknown { .. }));
+        assert!(parent.relation.behind.is_none());
         assert_eq!(parent.replay_base, Some(fork));
     }
 
@@ -2678,11 +2664,9 @@ mod tests {
         commit(&parent_ws.path(), "a\nb\nc\n", "advance");
         let meta = meta_with_edge(fork.clone());
 
-        let EdgeRelation::Known(commits) = child_ws.edge(&meta).unwrap().unwrap() else {
-            panic!("expected a known edge");
-        };
-        assert_eq!(commits.behind, vec![rev(&parent_ws.path(), "HEAD")]);
-        assert_eq!(commits.ahead, vec![rev(&child_ws.path(), "HEAD")]);
+        let commits = child_ws.edge(&meta).unwrap().unwrap();
+        assert_eq!(commits.behind, Some(vec![rev(&parent_ws.path(), "HEAD")]));
+        assert_eq!(commits.ahead, Some(vec![rev(&child_ws.path(), "HEAD")]));
         assert_eq!(parent_ws.edge(&meta).unwrap(), None);
 
         let info = child_ws.info(&meta).unwrap();
@@ -2709,15 +2693,19 @@ mod tests {
 
         assert_eq!(
             child_ws.edge(&meta).unwrap(),
-            Some(EdgeRelation::Unknown {
-                workspace: "child".to_string(),
+            Some(EdgeRelation {
+                base: fork,
+                tip: rev(&child_ws.path(), "HEAD"),
+                behind: None,
+                ahead: None,
             })
         );
         let info = child_ws.info(&meta).unwrap();
 
         let parent = info.parent.unwrap();
         assert_eq!(parent.replay_base, None);
-        assert!(matches!(parent.relation, EdgeRelation::Unknown { .. }));
+        assert!(parent.relation.behind.is_none());
+        assert!(parent.relation.ahead.is_none());
     }
 
     #[test]

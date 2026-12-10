@@ -13,7 +13,7 @@ use subspace::{
     metadata::ProjectMeta,
     project::Project,
     revision::{Revision, Sha},
-    workspace::{EdgeRelation, RelinkPlan, RepairPlan, Unrepairable, WorkspaceInfo, WorkspaceTree},
+    workspace::{RelinkPlan, RepairPlan, Unrepairable, WorkspaceInfo, WorkspaceTree},
     worktree::InProgressOperation,
 };
 
@@ -540,14 +540,8 @@ pub fn workspace_json<'a>(
             .and_then(|ws| ws.branch.as_deref()),
         parent: info.parent.as_ref().map(|p| ParentJson {
             name: p.name.clone(),
-            commits_behind: match &p.relation {
-                EdgeRelation::Known(edge) => Some(edge.behind.len()),
-                EdgeRelation::Unknown { .. } => None,
-            },
-            commits_ahead: match &p.relation {
-                EdgeRelation::Known(edge) => Some(edge.ahead.len()),
-                EdgeRelation::Unknown { .. } => None,
-            },
+            commits_behind: p.relation.behind.as_ref().map(Vec::len),
+            commits_ahead: p.relation.ahead.as_ref().map(Vec::len),
             rewritten: p.rewritten,
             replay_base: p.replay_base.as_ref().map(|sha| sha.sha()),
         }),
