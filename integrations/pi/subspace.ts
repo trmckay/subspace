@@ -212,6 +212,12 @@ const UNSET = Type.Optional(Type.Boolean({ description: "Clear the setting." }))
 const STAGED = Type.Optional(Type.Boolean({ description: "Carry staged changes." }));
 const UNSTAGED = Type.Optional(Type.Boolean({ description: "Carry unstaged changes." }));
 const UNTRACKED = Type.Optional(Type.Boolean({ description: "Carry untracked files." }));
+const FORCE = Type.Optional(
+	Type.Boolean({
+		description:
+			"For remove, remove a dirty or locked worktree. For abort, succeed when Git has no operation in progress.",
+	}),
+);
 const ALL = Type.Optional(
 	Type.Boolean({
 		description:
@@ -324,7 +330,7 @@ export const ACTIONS = {
 			target: Type.String({ description: "Workspace name or @sigil." }),
 			keepBranch: Type.Optional(Type.Boolean({ description: "Keep the git branch." })),
 			recursive: Type.Optional(Type.Boolean({ description: "Remove the workspace and its descendants." })),
-			force: Type.Optional(Type.Boolean({ description: "Remove the worktree even when it is dirty or locked." })),
+			force: FORCE,
 		},
 	},
 	rename: {
@@ -373,9 +379,9 @@ export const ACTIONS = {
 		},
 	},
 	mergeContinue: { fields: {} },
-	mergeAbort: { fields: {} },
+	mergeAbort: { fields: { force: FORCE } },
 	rebaseContinue: { fields: {} },
-	rebaseAbort: { fields: {} },
+	rebaseAbort: { fields: { force: FORCE } },
 	snapshotCreate: {
 		fields: { archiveRef: Type.Optional(Type.String({ description: "Git ref or @sigil to archive." })) },
 	},

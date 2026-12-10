@@ -178,6 +178,9 @@ test("maps recovery actions to their operations", () => {
 		for (const step of ["Continue", "Abort"] as const) {
 			const action = `${operation}${step}` as "mergeContinue" | "mergeAbort" | "rebaseContinue" | "rebaseAbort";
 			assert.deepEqual(actionArgs({ action }), [...global, operation, `--${step.toLowerCase()}`]);
+			if (step === "Abort") {
+				assert.deepEqual(actionArgs({ action, force: true }), [...global, operation, "--abort", "--force"]);
+			}
 		}
 	}
 });

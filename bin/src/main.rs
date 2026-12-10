@@ -322,6 +322,9 @@ enum Cmd {
         /// Abort a stopped merge.
         #[arg(long, group = "recovery")]
         abort: bool,
+        /// Succeed even when Git has no merge in progress.
+        #[arg(long, requires = "abort", conflicts_with = "resume")]
+        force: bool,
     },
     /// Rebase workspace onto a base workspace.
     Rebase {
@@ -341,6 +344,9 @@ enum Cmd {
         /// Abort a stopped rebase.
         #[arg(long, group = "recovery")]
         abort: bool,
+        /// Succeed even when Git has no rebase in progress.
+        #[arg(long, requires = "abort", conflicts_with = "resume")]
+        force: bool,
     },
     /// Archive a workspace's commit, list snapshots, or restore one.
     Snapshot {
@@ -1264,6 +1270,7 @@ fn machine_action_fields(name: &str) -> &'static [&'static str] {
             "deleteBranch",
         ],
         "rebasePreview" | "rebase" => &["base", "all"],
+        "mergeAbort" | "rebaseAbort" => &["force"],
         "snapshotCreate" => &["archiveRef"],
         "snapshotRestore" => &["snapshotFile", "name"],
         _ => &[],
@@ -1513,8 +1520,13 @@ fn run(cli: &Cli, out: &mut output::Stdio) -> Result<()> {
         Cmd::Repair { project, dry_run } => {
             cmd_repair(&state, cli, &hooks, out, project.as_deref(), *dry_run)
         }
-        Cmd::Merge { resume, abort, .. } if *resume || *abort => {
-            cmd_integration_recovery(&state, cli, out, "merge", *resume)
+        Cmd::Merge {
+            resume,
+            abort,
+            force,
+            ..
+        } if *resume || *abort => {
+            cmd_integration_recovery(&state, cli, out, "merge", *resume, *force)
         }
         Cmd::Merge {
             source,
@@ -1548,8 +1560,13 @@ fn run(cli: &Cli, out: &mut output::Stdio) -> Result<()> {
             *remove,
             *delete_branch,
         ),
-        Cmd::Rebase { resume, abort, .. } if *resume || *abort => {
-            cmd_integration_recovery(&state, cli, out, "rebase", *resume)
+        Cmd::Rebase {
+            resume,
+            abort,
+            force,
+            ..
+        } if *resume || *abort => {
+            cmd_integration_recovery(&state, cli, out, "rebase", *resume, *force)
         }
         Cmd::Rebase {
             base,
@@ -4515,7 +4532,11 @@ fn complete_rebase_recovery(
     worktree: &Worktree,
     lock: &ProjectLock,
     continue_rebase: bool,
+    force: bool,
 ) -> Result<&'static str> {
+    if force && !continue_rebase && worktree.operation_in_progress().is_none() {
+        return Ok("aborted");
+    }
     let args = if continue_rebase {
         ["--continue"]
     } else {
@@ -4544,8 +4565,12 @@ fn complete_merge_recovery(
     squash: Option<&SquashMode>,
     starting_head: Option<&Sha>,
     continue_merge: bool,
+    force: bool,
 ) -> Result<&'static str> {
     let in_progress = worktree.operation_in_progress().is_some();
+    if force && !continue_merge && !in_progress {
+        return Ok("aborted");
+    }
     let result = match (squash, continue_merge, in_progress) {
         (Some(_), true, true) | (Some(_), false, true) | (None, _, _) => worktree
             .cherry_pick_captured(
@@ -4616,6 +4641,7 @@ fn finish_integration_recovery(
     lock: &ProjectLock,
     integration: &IntegrationState,
     continue_integration: bool,
+    force: bool,
 ) -> Result<IntegrationRecovery> {
     let stash = integration.mode.strip_prefix("merge:stash:");
     let (operation, outcome, parent) = if integration.mode == "merge" || stash.is_some() {
@@ -4627,6 +4653,7 @@ fn finish_integration_recovery(
                 integration.squash.as_ref(),
                 integration.target.as_ref().map(|edge| &edge.base),
                 continue_integration,
+                force,
             )?,
             None,
         )
@@ -4643,7 +4670,7 @@ fn finish_integration_recovery(
             .ok_or_else(|| anyhow::anyhow!("stored rebase has no target"))?;
         (
             "rebase",
-            complete_rebase_recovery(worktree, lock, continue_integration)?,
+            complete_rebase_recovery(worktree, lock, continue_integration, force)?,
             if continue_integration {
                 Some(Some(target.clone()))
             } else {
@@ -4695,6 +4722,7 @@ fn cmd_integration_recovery(
     out: &mut output::Stdio,
     expected_operation: &str,
     continue_integration: bool,
+    force: bool,
 ) -> Result<()> {
     let ctx = resolve_context(state, cli)?;
     let ws = ctx.scope.require_workspace()?;
@@ -4705,16 +4733,33 @@ fn cmd_integration_recovery(
     let integration = meta
         .workspaces
         .get(ws.name())
-        .and_then(|entry| entry.integration.clone())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no stopped {expected_operation} for workspace {}",
-                ws.name()
-            )
-        })?;
-    require_recovery_operation(&integration, expected_operation)?;
-    let recovery =
-        finish_integration_recovery(project, ws, &wt, &lock, &integration, continue_integration)?;
+        .and_then(|entry| entry.integration.clone());
+    let recovery = if let Some(integration) = integration {
+        require_recovery_operation(&integration, expected_operation)?;
+        finish_integration_recovery(
+            project,
+            ws,
+            &wt,
+            &lock,
+            &integration,
+            continue_integration,
+            force,
+        )?
+    } else if force && !continue_integration && wt.operation_in_progress().is_none() {
+        IntegrationRecovery {
+            operation: if expected_operation == "merge" {
+                "merge"
+            } else {
+                "rebase"
+            },
+            outcome: "aborted",
+        }
+    } else {
+        bail!(
+            "no stopped {expected_operation} for workspace {}",
+            ws.name()
+        );
+    };
     drop(lock);
     let head = ws.worktree()?.head()?.sha();
     out.success(&machine::IntegrationJson {
@@ -7158,6 +7203,7 @@ mod tests {
                 delete_branch: false,
                 resume: false,
                 abort: false,
+                force: false,
             },
         };
         cmd_merge_in_context(
@@ -7293,8 +7339,16 @@ mod tests {
             mode: "merge".to_string(),
             squash: Some(SquashMode::Message("squashed".to_string())),
         };
-        finish_integration_recovery(&fixture.project, &root, &wt, &lock, &integration, true)
-            .unwrap();
+        finish_integration_recovery(
+            &fixture.project,
+            &root,
+            &wt,
+            &lock,
+            &integration,
+            true,
+            false,
+        )
+        .unwrap();
         assert_eq!(
             wt.list_revisions(&starting_head, &wt.head().unwrap())
                 .unwrap()
@@ -7374,7 +7428,8 @@ mod tests {
             .integration
             .clone()
             .unwrap();
-        finish_integration_recovery(&project, &root, &wt, &lock, &integration, true).unwrap();
+        finish_integration_recovery(&project, &root, &wt, &lock, &integration, true, false)
+            .unwrap();
 
         assert_eq!(
             wt.get_commit_summary(&wt.head().unwrap()).unwrap(),
@@ -7531,7 +7586,8 @@ mod tests {
             .clone()
             .unwrap_or_else(|| panic!("merge stopped before recovery state: {error:#}"));
         assert!(integration.mode.starts_with("merge:stash:"));
-        finish_integration_recovery(&project, &root, &wt, &lock, &integration, false).unwrap();
+        finish_integration_recovery(&project, &root, &wt, &lock, &integration, false, false)
+            .unwrap();
 
         assert_eq!(
             std::fs::read_to_string(fixture.root.join("base.txt")).unwrap(),
@@ -7713,6 +7769,7 @@ mod tests {
                 delete_branch: false,
                 resume: false,
                 abort: false,
+                force: false,
             },
         };
         let mut out = output::Stdio::stdio(true, Verbosity::Normal);
@@ -7819,6 +7876,7 @@ mod tests {
                 delete_branch: false,
                 resume: false,
                 abort: false,
+                force: false,
             },
         };
         let mut out = output::Stdio::stdio(true, Verbosity::Normal);
@@ -7921,6 +7979,7 @@ mod tests {
                 delete_branch: false,
                 resume: false,
                 abort: false,
+                force: false,
             },
         };
         let mut out = output::Stdio::stdio(true, Verbosity::Normal);
@@ -8027,6 +8086,7 @@ mod tests {
                 delete_branch: false,
                 resume: false,
                 abort: false,
+                force: false,
             },
         };
         let mut out = output::Stdio::stdio(true, Verbosity::Normal);
@@ -8153,6 +8213,7 @@ mod tests {
                 delete_branch: false,
                 resume: false,
                 abort: false,
+                force: false,
             },
         );
         assert!(value["plan"]["effects"].is_object());
@@ -8183,6 +8244,7 @@ mod tests {
                 all: false,
                 resume: false,
                 abort: false,
+                force: false,
             },
         );
         assert_eq!(value["plan"]["stopped"], false);
@@ -8211,6 +8273,7 @@ mod tests {
                 delete_branch: false,
                 resume: false,
                 abort: false,
+                force: false,
             },
         );
         assert_eq!(
@@ -8248,6 +8311,7 @@ mod tests {
                 delete_branch: false,
                 resume: false,
                 abort: false,
+                force: false,
             },
         );
         assert_eq!(value["plan"]["dropped_commits"], json!([]));
@@ -8288,6 +8352,7 @@ mod tests {
                 delete_branch: false,
                 resume: false,
                 abort: false,
+                force: false,
             },
         );
         assert_eq!(merge["plan"]["dropped_commits"], json!([]));
@@ -8308,6 +8373,7 @@ mod tests {
                 all: false,
                 resume: false,
                 abort: false,
+                force: false,
             },
         );
         assert_eq!(rebase["plan"]["dropped_commits"], json!([]));
@@ -8339,6 +8405,7 @@ mod tests {
                 delete_branch: false,
                 resume: false,
                 abort: false,
+                force: false,
             },
         );
         assert_eq!(
@@ -8370,6 +8437,7 @@ mod tests {
                 all: false,
                 resume: false,
                 abort: false,
+                force: false,
             },
         );
         assert_eq!(value["plan"]["dropped_commits"], json!([]));
@@ -8430,6 +8498,7 @@ mod tests {
             &lock,
             &integration,
             true,
+            false,
         )
         .unwrap_err();
         drop(lock);
@@ -8481,6 +8550,7 @@ mod tests {
             &lock,
             &integration,
             false,
+            false,
         )
         .unwrap_err();
         drop(lock);
@@ -8497,6 +8567,39 @@ mod tests {
                 .integration
                 .is_some()
         );
+    }
+
+    #[test]
+    fn rebase_force_abort_clears_state_after_git_abort() {
+        let fixture = inspection_fixture();
+        start_conflicted_rebase(&fixture, false);
+        git(&fixture.child, &["rebase", "--abort"]);
+        let original_head = git_head(&fixture.child);
+
+        let lock = fixture.project.lock("test").unwrap();
+        let workspace = Workspace::new(fixture.project.clone(), "child".to_string());
+        let worktree = workspace.worktree().unwrap();
+        let before = fixture.project.metadata().read().unwrap();
+        let entry = before.workspaces.get("child").unwrap();
+        let integration = entry.integration.clone().unwrap();
+        let original_parent = entry.parent.clone();
+        drop(before);
+        let recovery = finish_integration_recovery(
+            &fixture.project,
+            &workspace,
+            &worktree,
+            &lock,
+            &integration,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(recovery.outcome, "aborted");
+        let after = fixture.project.metadata().read().unwrap();
+        let entry = after.workspaces.get("child").unwrap();
+        assert!(entry.integration.is_none());
+        assert_eq!(entry.parent, original_parent);
+        assert_eq!(git_head(&fixture.child), original_head);
     }
 
     #[test]
@@ -8527,6 +8630,7 @@ mod tests {
             &lock,
             &integration,
             true,
+            false,
         )
         .unwrap();
         assert_eq!(recovery.operation, "merge");
@@ -8572,6 +8676,7 @@ mod tests {
             &lock,
             &integration,
             false,
+            false,
         )
         .unwrap_err();
         drop(lock);
@@ -8588,6 +8693,97 @@ mod tests {
                 .integration
                 .is_some()
         );
+    }
+
+    #[test]
+    fn merge_force_abort_clears_state_after_git_abort() {
+        let fixture = inspection_fixture();
+        start_conflicted_merge(&fixture);
+        git(&fixture.root, &["cherry-pick", "--abort"]);
+        let original_head = git_head(&fixture.root);
+
+        let lock = fixture.project.lock("test").unwrap();
+        let workspace = Workspace::new(fixture.project.clone(), "root".to_string());
+        let worktree = workspace.worktree().unwrap();
+        let integration = fixture
+            .project
+            .metadata()
+            .read()
+            .unwrap()
+            .workspaces
+            .get("root")
+            .unwrap()
+            .integration
+            .clone()
+            .unwrap();
+        let recovery = finish_integration_recovery(
+            &fixture.project,
+            &workspace,
+            &worktree,
+            &lock,
+            &integration,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(recovery.outcome, "aborted");
+        assert!(
+            fixture.project.metadata().read().unwrap().workspaces["root"]
+                .integration
+                .is_none()
+        );
+        assert_eq!(git_head(&fixture.root), original_head);
+    }
+
+    #[test]
+    fn force_abort_still_aborts_an_active_merge() {
+        let fixture = inspection_fixture();
+        start_conflicted_merge(&fixture);
+        let lock = fixture.project.lock("test").unwrap();
+        let workspace = Workspace::new(fixture.project.clone(), "root".to_string());
+        let worktree = workspace.worktree().unwrap();
+        let integration = fixture.project.metadata().read().unwrap().workspaces["root"]
+            .integration
+            .clone()
+            .unwrap();
+        finish_integration_recovery(
+            &fixture.project,
+            &workspace,
+            &worktree,
+            &lock,
+            &integration,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(worktree.operation_in_progress().is_none());
+        assert!(
+            fixture.project.metadata().read().unwrap().workspaces["root"]
+                .integration
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn force_abort_without_stored_state_is_a_noop() {
+        let fixture = inspection_fixture();
+        let original_head = git_head(&fixture.root);
+        for operation in ["merge", "rebase"] {
+            let cli = Cli::parse_from([
+                "subspace",
+                "--project",
+                "proj",
+                "--workspace",
+                "root",
+                operation,
+                "--abort",
+                "--force",
+            ]);
+            let mut out = output::Stdio::stdio(true, Verbosity::Normal);
+            cmd_integration_recovery(&fixture.state, &cli, &mut out, operation, false, true)
+                .unwrap();
+        }
+        assert_eq!(git_head(&fixture.root), original_head);
     }
 
     #[test]
@@ -8610,6 +8806,7 @@ mod tests {
                 delete_branch: false,
                 resume: false,
                 abort: false,
+                force: false,
             },
         );
         assert_eq!(
@@ -8967,6 +9164,9 @@ mod tests {
             for flag in ["--continue", "--abort"] {
                 assert!(Cli::try_parse_from(["subspace", operation, flag]).is_ok());
             }
+            assert!(Cli::try_parse_from(["subspace", operation, "--abort", "--force"]).is_ok());
+            assert!(Cli::try_parse_from(["subspace", operation, "--continue", "--force"]).is_err());
+            assert!(Cli::try_parse_from(["subspace", operation, "--force"]).is_err());
         }
         for argv in [
             vec!["subspace", "merge"],
