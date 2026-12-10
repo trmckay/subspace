@@ -277,7 +277,8 @@ function _subspace() {
                         '--remove[remove the source workspace after a successful merge]' \
                         '--delete-branch[delete the source branch with the source workspace]' \
                         '--continue[continue a stopped merge]' \
-                        '--abort[abort a stopped merge]' ;;
+                        '--abort[abort a stopped merge]' \
+                        '--force[abort even when Git has no merge in progress]' ;;
                 list)
                     _arguments \
                         '--parents[print "name<TAB>parent" per workspace]' ;;
@@ -299,7 +300,8 @@ function _subspace() {
                         '-i[rebase interactively (git rebase -i)]' \
                         '--all[replay every commit ahead of the base, not just those ahead of the branch point]' \
                         '--continue[continue a stopped rebase]' \
-                        '--abort[abort a stopped rebase]' ;;
+                        '--abort[abort a stopped rebase]' \
+                        '--force[abort even when Git has no rebase in progress]' ;;
                 remove)
                     _arguments \
                         '1:target:_subspace_absolute_names' \
