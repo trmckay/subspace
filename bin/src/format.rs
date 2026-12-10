@@ -1,8 +1,5 @@
 use subspace::{
-    git::GitFileStatus,
-    tree::Tree,
-    workspace::{EdgeRelation, WorkspaceInfo},
-    worktree::InProgressOperation,
+    git::GitFileStatus, tree::Tree, workspace::WorkspaceInfo, worktree::InProgressOperation,
 };
 
 #[derive(Clone, Copy)]
@@ -38,16 +35,21 @@ pub fn format_tree_workspace(name: &str, info: &WorkspaceInfo, color: bool) -> S
     let mut groups = Vec::new();
     if let Some(parent) = &info.parent {
         let mut counts = Vec::new();
-        match &parent.relation {
-            EdgeRelation::Known(edge) => {
-                if !edge.behind.is_empty() {
-                    counts.push(ansi(Color::Red, &format!("-{}", edge.behind.len()), color));
-                }
-                if !edge.ahead.is_empty() {
-                    counts.push(ansi(Color::Green, &format!("+{}", edge.ahead.len()), color));
-                }
+        match &parent.relation.behind {
+            Some(commits) if !commits.is_empty() => {
+                counts.push(ansi(Color::Red, &format!("-{}", commits.len()), color));
             }
-            EdgeRelation::Unknown { .. } => counts.push(ansi(Color::Red, "?", color)),
+            None => counts.push(ansi(Color::Red, "?", color)),
+            _ => {}
+        }
+        match &parent.relation.ahead {
+            Some(commits) if !commits.is_empty() => {
+                counts.push(ansi(Color::Green, &format!("+{}", commits.len()), color));
+            }
+            None if parent.relation.behind.is_some() => {
+                counts.push(ansi(Color::Red, "?", color));
+            }
+            _ => {}
         }
         if !counts.is_empty() {
             groups.push(format!(
@@ -150,7 +152,7 @@ mod tests {
     use subspace::{
         git::GitStatus,
         revision::Sha,
-        workspace::{EdgeCommits, ParentData},
+        workspace::{EdgeRelation, ParentData},
         worktree::RebaseSteps,
     };
 
@@ -158,16 +160,11 @@ mod tests {
         let sha = Sha::from_hex("0123456789012345678901234567890123456789").unwrap();
         ParentData {
             name: "root".to_string(),
-            relation: match commits {
-                Some((behind, ahead)) => EdgeRelation::Known(EdgeCommits {
-                    base: sha,
-                    tip: sha,
-                    behind: vec![sha; behind],
-                    ahead: vec![sha; ahead],
-                }),
-                None => EdgeRelation::Unknown {
-                    workspace: "root".to_string(),
-                },
+            relation: EdgeRelation {
+                base: sha,
+                tip: sha,
+                behind: commits.map(|(behind, _)| vec![sha; behind]),
+                ahead: commits.map(|(_, ahead)| vec![sha; ahead]),
             },
             rewritten: false,
             replay_base: commits.map(|_| sha),
@@ -229,6 +226,22 @@ mod tests {
             "stale (commits: ?)"
         );
         assert!(format_tree_workspace("stale", &info, true).contains("\x1b[31m?\x1b[0m"));
+        if let Some(parent) = &mut info.parent {
+            parent.relation.behind = None;
+            parent.relation.ahead = Some(vec![parent.relation.tip; 2]);
+        }
+        assert_eq!(
+            format_tree_workspace("child", &info, false),
+            "child (commits: ?/+2)"
+        );
+        if let Some(parent) = &mut info.parent {
+            parent.relation.behind = Some(vec![parent.relation.base; 3]);
+            parent.relation.ahead = None;
+        }
+        assert_eq!(
+            format_tree_workspace("child", &info, false),
+            "child (commits: -3/?)"
+        );
         info.parent = None;
         info.git_status
             .index

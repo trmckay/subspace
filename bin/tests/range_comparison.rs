@@ -173,7 +173,7 @@ fn edge_commits_count_matching_patches_and_inherited_commits() {
     git(&parent, &["reset", "--hard", "HEAD~1"]);
     let status = run(&["-P", "p", "-w", "grandchild", "show"]);
     assert!(status["parent"]["commits_behind"].is_null());
-    assert!(status["parent"]["commits_ahead"].is_null());
+    assert_eq!(status["parent"]["commits_ahead"], 0);
     assert!(!status["parent"]["replay_base"].is_null());
     let (ok, error) = run_result(&["-P", "p", "-w", "grandchild", "log", "--parent"]);
     assert!(!ok);
@@ -201,6 +201,9 @@ fn edge_commits_count_matching_patches_and_inherited_commits() {
     git(&child, &["checkout", "--orphan", "unrelated"]);
     git(&child, &["rm", "-qrf", "."]);
     commit(&child, "unrelated", "unrelated\n", "unrelated");
+    let status = run(&["-P", "p", "-w", "child", "show"]);
+    assert_eq!(status["parent"]["commits_behind"], 2);
+    assert!(status["parent"]["commits_ahead"].is_null());
     let (ok, error) = run_result(&["-P", "p", "-w", "child", "commits"]);
     assert!(!ok);
     assert!(
