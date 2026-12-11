@@ -70,12 +70,15 @@ pub struct ParentData {
 }
 
 /// How a rebase runs. `interactive` opens `git rebase -i` and always replays the commits of the
-/// workspace, even when the base tip already leads HEAD. `all` replays every commit ahead of the
-/// base, not only those ahead of the branch point.
+/// workspace, even when the base tip already leads HEAD. `autosquash` also replays in that case,
+/// so fixup commits can be folded. `all` replays every commit ahead of the base, not only those
+/// ahead of the branch point.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RebaseMode {
     /// Open the interactive todo editor, and always replay the commits of the workspace.
     pub interactive: bool,
+    /// Fold fixup and squash commits into their targets during replay.
+    pub autosquash: bool,
     /// Replay the whole branch, and ignore the stored branch point.
     pub all: bool,
 }
@@ -86,6 +89,8 @@ pub struct RebaseMode {
 pub struct RebaseIo<'a> {
     /// Open the interactive todo editor. `on_output` is not used in this case.
     pub interactive: bool,
+    /// Pass `--autosquash` to the replay.
+    pub autosquash: bool,
     /// Pass `--quiet` to the replay.
     pub quiet: bool,
     /// When given, the replay is captured rather than inherited, and every stdout line reaches
@@ -364,8 +369,8 @@ impl Workspace {
     /// When the base tip leads HEAD and includes the stored fork point, the plan skips the replay.
     /// It also skips when the stored fork point is stale.
     /// A base below a valid fork point needs a replay to exclude inherited commits.
-    /// Under `interactive` it still replays the commits of the workspace, so `git rebase -i` can
-    /// edit them. See [`Workspace::replay_branch_point`] for how it picks the branch point.
+    /// Under `interactive` or `autosquash` it still replays the commits of the workspace, so Git
+    /// can edit or fold them. See [`Workspace::replay_branch_point`] for the branch point.
     pub fn plan_rebase(
         &self,
         worktree: &Worktree,
@@ -381,7 +386,7 @@ impl Workspace {
         if mode.all && self.parent_workspace(meta).as_ref() == Some(onto_ws) {
             self.require_chain_current(onto_ws, meta)?;
         }
-        if !mode.interactive && worktree.is_ancestor(onto_head, head)? {
+        if !mode.interactive && !mode.autosquash && worktree.is_ancestor(onto_head, head)? {
             let inherited = match self.parent_edge(meta) {
                 Some(edge) if !mode.all => {
                     !worktree.is_ancestor(&edge.base, head)?
@@ -426,6 +431,9 @@ impl Workspace {
             let mut rebase_args = vec!["--rebase-merges", "--reapply-cherry-picks", "--empty=keep"];
             if io.interactive {
                 rebase_args.push("--interactive");
+            }
+            if io.autosquash {
+                rebase_args.push("--autosquash");
             }
             if io.quiet {
                 rebase_args.push("--quiet");
@@ -1574,6 +1582,7 @@ mod tests {
                 },
                 RebaseIo {
                     interactive: false,
+                    autosquash: false,
                     quiet: true,
                     on_output: None,
                 },
@@ -1652,6 +1661,7 @@ mod tests {
                 &plan,
                 RebaseIo {
                     interactive: false,
+                    autosquash: false,
                     quiet: true,
                     on_output: None,
                 },
@@ -1712,6 +1722,7 @@ mod tests {
                 &plan,
                 RebaseIo {
                     interactive: false,
+                    autosquash: false,
                     quiet: true,
                     on_output: None,
                 },
@@ -2593,6 +2604,7 @@ mod tests {
                 &head,
                 RebaseMode {
                     interactive,
+                    autosquash: false,
                     all: false,
                 },
             );
@@ -2636,6 +2648,7 @@ mod tests {
                 &head,
                 RebaseMode {
                     interactive: true,
+                    autosquash: false,
                     all: false,
                 },
             ),
@@ -2952,6 +2965,36 @@ mod tests {
     }
 
     #[test]
+    fn plan_rebase_autosquash_replays_even_when_base_is_unmoved() {
+        let (_dir, parent_ws, child_ws, fork) = parent_child();
+        let meta = meta_with_edge(fork);
+        let child_wt = child_ws.worktree().unwrap();
+        let base_head = parent_ws.worktree().unwrap().head().unwrap();
+        let head = child_wt.head().unwrap();
+
+        let plan = child_ws
+            .plan_rebase(
+                &child_wt,
+                &meta,
+                &parent_ws,
+                &base_head,
+                &head,
+                RebaseMode {
+                    autosquash: true,
+                    ..RebaseMode::default()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            plan,
+            RebasePlan::Replay {
+                branch_point: Some(fork)
+            }
+        );
+    }
+
+    #[test]
     fn plan_rebase_replays_own_commits_onto_an_ancestor_below_the_fork() {
         let (_dir, parent_ws, child_ws, fork) = parent_child();
         let meta = meta_with_edge(fork);
@@ -3012,6 +3055,7 @@ mod tests {
                 &head,
                 RebaseMode {
                     interactive: true,
+                    autosquash: false,
                     all: false,
                 },
             )
@@ -3070,6 +3114,7 @@ mod tests {
 
         let mode = RebaseMode {
             interactive: false,
+            autosquash: false,
             all: true,
         };
         match child_ws.plan_rebase(&child_wt, &meta, &parent_ws, &base_head, &head, mode) {
@@ -3096,6 +3141,7 @@ mod tests {
                 &head,
                 RebaseMode {
                     interactive: false,
+                    autosquash: false,
                     all: true,
                 },
             )
@@ -3175,6 +3221,7 @@ mod tests {
                 &plan,
                 RebaseIo {
                     interactive: false,
+                    autosquash: false,
                     quiet: true,
                     on_output: None,
                 },
@@ -3192,6 +3239,52 @@ mod tests {
         let edge = child_ws.parent_edge(&updated).unwrap();
         assert_eq!(edge.name, "parent");
         assert_eq!(edge.base, base_head.commit());
+    }
+
+    #[test]
+    fn rebase_onto_autosquashes_a_fixup_without_an_interactive_editor() {
+        let (_dir, parent_ws, child_ws, fork) = parent_child();
+        let child_path = child_ws.path();
+        let target = rev(&child_path, "HEAD");
+        std::fs::write(child_path.join("fixup.txt"), "fixed\n").unwrap();
+        git(&child_path, &["add", "fixup.txt"]);
+        git(&child_path, &["commit", "-q", "--fixup", &target.sha()]);
+
+        let project = child_ws.project().clone();
+        let lock = project.lock("test").unwrap();
+        let base_head = parent_ws.worktree().unwrap().head().unwrap();
+        let plan = RebasePlan::Replay {
+            branch_point: Some(fork),
+        };
+        let outcome = child_ws
+            .rebase_onto(
+                &lock,
+                &parent_ws,
+                &base_head,
+                &plan,
+                RebaseIo {
+                    autosquash: true,
+                    quiet: true,
+                    ..RebaseIo::default()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(outcome, RebaseOutcome::Reanchored);
+        assert_eq!(rev(&child_path, "HEAD^"), fork);
+        assert_ne!(rev(&child_path, "HEAD"), target);
+        let subject = crate::worktree::git_capture(
+            &child_path,
+            "log",
+            None,
+            &["-1".to_string(), "--format=%s".to_string()],
+        )
+        .unwrap();
+        assert_eq!(subject.stdout, "child work\n");
+        assert_eq!(
+            std::fs::read_to_string(child_path.join("fixup.txt")).unwrap(),
+            "fixed\n"
+        );
     }
 
     #[test]
@@ -3223,6 +3316,7 @@ mod tests {
             &plan,
             RebaseIo {
                 interactive: false,
+                autosquash: false,
                 quiet: true,
                 on_output: None,
             },
@@ -3259,6 +3353,7 @@ mod tests {
             &plan,
             RebaseIo {
                 interactive: false,
+                autosquash: false,
                 quiet: true,
                 on_output: Some(&mut sink),
             },
@@ -3324,6 +3419,7 @@ mod tests {
             &plan,
             RebaseIo {
                 interactive: true,
+                autosquash: false,
                 quiet: true,
                 on_output: None,
             },

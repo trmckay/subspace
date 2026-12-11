@@ -298,6 +298,7 @@ function _subspace() {
                     _arguments \
                         '1::base branch:_subspace_names' \
                         '-i[rebase interactively (git rebase -i)]' \
+                        '--autosquash[fold fixup and squash commits into their targets]' \
                         '--all[replay every commit ahead of the base, not just those ahead of the branch point]' \
                         '--continue[continue a stopped rebase]' \
                         '--abort[abort a stopped rebase]' \

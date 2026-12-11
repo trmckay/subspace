@@ -68,6 +68,17 @@ test("registers one flat, sequential Pi tool with the binding's action names", (
 	assert.match(schema.properties.from?.description ?? "", /diff \(required\).*log \(required\)/);
 });
 
+test("exposes autosquash on typed rebase actions", async () => {
+	const { tool, calls } = harness(async (call) => success(call));
+	const schema = tool.parameters as typeof Params & { properties: Record<string, { description?: string }> };
+	assert.match(schema.properties.autoSquash?.description ?? "", /rebasePreview.*rebase/);
+	await run({ action: "rebasePreview", autoSquash: true }, tool);
+	assert.deepEqual(
+		calls.map(({ call }) => call),
+		[{ action: "rebasePreview", autoSquash: true }],
+	);
+});
+
 test("selects a project path before dispatch and sends its cwd to Pi exec", async () => {
 	const signal = new AbortController().signal;
 	const { tool, calls, executions } = harness(async (call, options) => {

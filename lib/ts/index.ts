@@ -411,8 +411,8 @@ export const ACTIONS = {
 	rebasePreview: read(
 		"integrations",
 		["rebase", "--preview"],
-		(p) => ["rebase", ...pos(p.base), ...flag("--all", p.all), "--preview"],
-		["base", "all"],
+		(p) => ["rebase", ...pos(p.base), ...flag("--all", p.all), ...flag("--autosquash", p.autoSquash), "--preview"],
+		["base", "all", "autoSquash"],
 		[],
 		"object",
 		["plan"],
@@ -420,8 +420,8 @@ export const ACTIONS = {
 	rebase: write(
 		"integrations",
 		["rebase"],
-		(p) => ["rebase", ...pos(p.base), ...flag("--all", p.all)],
-		["base", "all"],
+		(p) => ["rebase", ...pos(p.base), ...flag("--all", p.all), ...flag("--autosquash", p.autoSquash)],
+		["base", "all", "autoSquash"],
 		[],
 		"object",
 		["project", "workspace", "base", "base_head", "previous_head", "outcome"],

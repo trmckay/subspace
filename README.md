@@ -26,3 +26,18 @@ Load the package in Pi:
 ```sh
 pi install /absolute/path/to/subspace
 ```
+
+## Rebase with autosquash
+
+Pass `--autosquash` to fold `fixup!` and `squash!` commits into their targets during a rebase.
+It is off by default.
+Unlike a plain rebase, it replays local commits even if the base has not moved.
+Use `--preview` to inspect the replay before applying it.
+
+```sh
+subspace rebase --autosquash --preview
+subspace rebase --autosquash
+```
+
+The Pi tool accepts `autoSquash: true` on `rebasePreview` and `rebase`.
+Recovery actions (`rebaseContinue` and `rebaseAbort`) do not take this option.
