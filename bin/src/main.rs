@@ -1238,8 +1238,8 @@ fn machine_action_fields(name: &str) -> &'static [&'static str] {
         "default" => &["set"],
         "branchPrefix" | "workspaceBranch" => &["set", "unset"],
         "list" => &["parents"],
-        "diff" | "log" => &["from", "to", "output", "paths"],
-        "commits" => &["diff"],
+        "diff" | "log" => &["from", "to", "output", "paths", "gitArgs"],
+        "commits" => &["diff", "gitArgs"],
         "projectRemove" => &["name", "removeDirectory"],
         "projectRename" => &["name", "newName", "noMove"],
         "projectMove" => &["name", "dir"],
@@ -2813,6 +2813,14 @@ fn flag_range(ctx: &Context, state: &GlobalState, range: &RangeArgs) -> Result<O
     Ok(None)
 }
 
+fn strip_git_separator(args: &[String]) -> &[String] {
+    if args.first().is_some_and(|arg| arg == "--") {
+        &args[1..]
+    } else {
+        args
+    }
+}
+
 fn split_target<'a>(
     ctx: &Context,
     state: &GlobalState,
@@ -3086,6 +3094,7 @@ fn cmd_diff(
     let wt = ws.worktree()?;
     warn_if_range_parent_rewritten(&ctx, state, ws, range, out)?;
     let (rev, extra) = split_target(&ctx, state, range, args)?;
+    let extra = strip_git_separator(extra);
     let (settings, extra) =
         take_passthrough_color(capture_settings(cli, settings, out), out.json(), extra);
     let mut diff_args = vec![git_color_arg(settings)];
@@ -3166,6 +3175,7 @@ fn cmd_log(
         let (rev, extra) = split_target(&ctx, state, range, args)?;
         (rev, extra, None)
     };
+    let extra = strip_git_separator(extra);
     let (settings, extra) =
         take_passthrough_color(capture_settings(cli, settings, out), out.json(), extra);
     let mut log_args: Vec<String> = vec![git_color_arg(settings)];

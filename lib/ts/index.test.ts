@@ -57,9 +57,9 @@ test("selects the edge commit view", () => {
 });
 
 test("validates typed workspace ranges and repository paths", () => {
-	assert.throws(
-		() => actionArgs({ action: "log", from: "main", to: "topic", gitArgs: ["--stat"] }),
-		/no gitArgs field/,
+	assert.deepEqual(
+		actionArgs({ action: "log", from: "main", to: "topic", gitArgs: ["--pretty=format:%s", "--no-patch"] }).slice(-3),
+		["--", "--pretty=format:%s", "--no-patch"],
 	);
 	assert.throws(
 		() => actionArgs({ action: "diff", from: "main", to: "topic", paths: ["../secret"] }),
@@ -71,6 +71,20 @@ test("validates typed workspace ranges and repository paths", () => {
 		() => actionArgs({ action: "log", from: "main", to: "topic", rangeMode: "symmetric" }),
 		/no rangeMode field/,
 	);
+});
+
+test("forwards Git flags only for diff, log, and commits", () => {
+	for (const action of ["diff", "log", "commits"] as const) {
+		const call = action === "commits" ? { action } : { action, from: "main", to: "topic" };
+		const args = actionArgs({ ...call, gitArgs: ["--stat", "--color=never"] });
+		assert.deepEqual(args.slice(-3), ["--", "--stat", "--color=never"]);
+		assert.equal(actionArgs({ ...call, gitArgs: [] }).includes("--"), false);
+		assert.ok(ACTION_CAPABILITIES.actions[action]?.fields.includes("gitArgs"));
+		for (const invalid of ["--stat", ["--stat", 1]]) {
+			assert.throws(() => actionArgs({ ...call, gitArgs: invalid }), /gitArgs must be an array of strings/);
+		}
+	}
+	assert.throws(() => actionArgs({ action: "rebase", gitArgs: ["--stat"] }), /no gitArgs field/);
 });
 
 test("rejects invalid field relationships before execution", async () => {
