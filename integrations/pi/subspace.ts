@@ -28,6 +28,9 @@ const RANGE_FIELDS = {
 	to: Type.String({ description: "Required for diff and log. End workspace name or @sigil." }),
 	output: Type.Optional(StringEnum(["patch", "stat", "nameOnly"] as const, { description: "Git output mode." })),
 	paths: Type.Optional(Type.Array(Type.String(), { description: "Repository-relative paths to include." })),
+	gitArgs: Type.Optional(
+		Type.Array(Type.String(), { description: "Extra Git arguments forwarded after -- for diff, log, or commits." }),
+	),
 };
 
 // One call of the tool: the action name and the fields of that action.
@@ -266,7 +269,12 @@ export const ACTIONS = {
 	diff: { fields: RANGE_FIELDS },
 	log: { fields: RANGE_FIELDS },
 	commits: {
-		fields: { diff: Type.Optional(Type.Boolean({ description: "Show one diff from the fork point to HEAD." })) },
+		fields: {
+			diff: Type.Optional(Type.Boolean({ description: "Show one diff from the fork point to HEAD." })),
+			gitArgs: Type.Optional(
+				Type.Array(Type.String(), { description: "Extra Git arguments forwarded after -- for diff, log, or commits." }),
+			),
+		},
 	},
 	projectCurrent: { fields: {} },
 	projectList: { fields: {} },

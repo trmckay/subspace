@@ -41,3 +41,19 @@ subspace rebase --autosquash
 
 The Pi tool accepts `autoSquash: true` on `rebasePreview` and `rebase`.
 Recovery actions (`rebaseContinue` and `rebaseAbort`) do not take this option.
+
+## Forward Git arguments
+
+`diff` and `log` compare workspace ranges, while `commits` shows the child-side commits from its stored fork point.
+These three commands forward extra arguments to Git after `--`.
+
+```sh
+subspace diff --from main --to topic -- --stat
+subspace log --from main --to topic -- --format=%s
+subspace commits -- --format=%s
+subspace commits --diff -- --name-only
+```
+
+The Pi tool accepts a `gitArgs` string array on `diff`, `log`, and `commits`.
+For example, `{ "action": "log", "from": "main", "to": "topic", "gitArgs": ["--format=%s"] }` forwards `--format=%s` after `--`.
+It does not accept `gitArgs` on rebase, merge, or other actions.

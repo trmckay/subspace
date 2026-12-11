@@ -86,13 +86,25 @@ fn edge_commits_count_matching_patches_and_inherited_commits() {
     assert_eq!(status["parent"]["commits_ahead"], 2);
 
     for range in ["--parent", "main..child", "main...child"] {
-        let diff = run(&["-P", "p", "-w", "child", "diff", range, "--name-only"]);
+        let diff = run(&["-P", "p", "-w", "child", "diff", range, "--", "--name-only"]);
+        assert!(
+            diff["args"]
+                .as_array()
+                .unwrap()
+                .contains(&Value::from("--name-only"))
+        );
         let files = diff["stdout"].as_str().unwrap();
         assert!(files.lines().any(|file| file == "same"), "{range}: {diff}");
         assert!(files.lines().any(|file| file == "child"));
         assert!(!files.lines().any(|file| file == "parent"));
 
-        let log = run(&["-P", "p", "-w", "child", "log", range, "--format=%s"]);
+        let log = run(&["-P", "p", "-w", "child", "log", range, "--", "--format=%s"]);
+        assert!(
+            log["args"]
+                .as_array()
+                .unwrap()
+                .contains(&Value::from("--format=%s"))
+        );
         let subjects = log["stdout"].as_str().unwrap();
         assert_eq!(
             subjects.lines().collect::<Vec<_>>(),

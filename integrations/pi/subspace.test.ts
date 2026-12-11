@@ -79,6 +79,17 @@ test("exposes autosquash on typed rebase actions", async () => {
 	);
 });
 
+test("exposes Git arguments on mapped read actions", async () => {
+	const { tool, calls } = harness(async (call) => success(call));
+	const schema = tool.parameters as typeof Params & { properties: Record<string, { description?: string }> };
+	assert.match(schema.properties.gitArgs?.description ?? "", /diff.*log.*commits/);
+	await run({ action: "log", from: "main", to: "topic", gitArgs: ["--format=%s"] }, tool);
+	assert.deepEqual(
+		calls.map(({ call }) => call),
+		[{ action: "log", from: "main", to: "topic", gitArgs: ["--format=%s"] }],
+	);
+});
+
 test("selects a project path before dispatch and sends its cwd to Pi exec", async () => {
 	const signal = new AbortController().signal;
 	const { tool, calls, executions } = harness(async (call, options) => {

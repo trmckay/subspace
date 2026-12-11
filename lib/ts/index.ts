@@ -178,7 +178,11 @@ function newWorkspaceArgs(p: ActionCall): string[] {
 	];
 }
 
-const rangeFields = ["from", "to", "output", "paths"] as const;
+const rangeFields = ["from", "to", "output", "paths", "gitArgs"] as const;
+
+function gitArgs(p: ActionCall): string[] {
+	return Array.isArray(p.gitArgs) && p.gitArgs.length > 0 ? ["--", ...(p.gitArgs as string[])] : [];
+}
 const newWorkspaceFields = ["name", "ref", "branch", "detach", "staged", "unstaged", "untracked"] as const;
 
 export const ACTIONS = {
@@ -236,24 +240,30 @@ export const ACTIONS = {
 		"repair",
 	]),
 	tree: read("reads", ["tree"], () => ["tree"], [], [], "array"),
-	diff: read("reads", ["diff"], (p) => ["diff", ...rangeArgs(p)], rangeFields, ["from", "to"], "object", [
+	diff: read(
+		"reads",
+		["diff"],
+		(p) => ["diff", ...rangeArgs(p), ...gitArgs(p)],
+		rangeFields,
+		["from", "to"],
+		"object",
+		["command", "range", "args", "stdout"],
+	),
+	log: read("reads", ["log"], (p) => ["log", ...rangeArgs(p), ...gitArgs(p)], rangeFields, ["from", "to"], "object", [
 		"command",
 		"range",
 		"args",
 		"stdout",
 	]),
-	log: read("reads", ["log"], (p) => ["log", ...rangeArgs(p)], rangeFields, ["from", "to"], "object", [
-		"command",
-		"range",
-		"args",
-		"stdout",
-	]),
-	commits: read("reads", ["commits"], (p) => ["commits", ...flag("--diff", p.diff)], ["diff"], [], "object", [
-		"command",
-		"range",
-		"args",
-		"stdout",
-	]),
+	commits: read(
+		"reads",
+		["commits"],
+		(p) => ["commits", ...flag("--diff", p.diff), ...gitArgs(p)],
+		["diff", "gitArgs"],
+		[],
+		"object",
+		["command", "range", "args", "stdout"],
+	),
 	projectCurrent: read("reads", ["project", "current"], () => ["project", "current"], [], [], "object", [
 		"project",
 		"path",
@@ -538,6 +548,12 @@ function checkCall(call: ActionCall): ActionDefinition {
 		!["patch", "stat", "nameOnly"].includes(String(call.output))
 	)
 		throw new SubspaceBindingError("invalid-call", `The ${call.action} output is invalid.`);
+	if (
+		(call.action === "diff" || call.action === "log" || call.action === "commits") &&
+		call.gitArgs !== undefined &&
+		(!Array.isArray(call.gitArgs) || call.gitArgs.some((arg) => typeof arg !== "string"))
+	)
+		throw new SubspaceBindingError("invalid-call", `The ${call.action} gitArgs must be an array of strings.`);
 	if (
 		(call.action === "diff" || call.action === "log") &&
 		call.paths !== undefined &&
