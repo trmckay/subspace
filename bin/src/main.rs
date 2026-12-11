@@ -334,6 +334,9 @@ enum Cmd {
         /// Rebase interactively (git rebase -i).
         #[arg(id = "rebase_interactive", short = 'i', conflicts_with = "recovery")]
         interactive: bool,
+        /// Fold fixup and squash commits into their targets during replay.
+        #[arg(long, conflicts_with = "recovery")]
+        autosquash: bool,
         /// Replay every commit ahead of the base, not only those ahead of the branch point. It
         /// keeps the commits that the base rewrote below the branch point.
         #[arg(long, conflicts_with = "recovery")]
@@ -1133,6 +1136,7 @@ fn integration_preview_in_context(
         Cmd::Rebase {
             base,
             interactive,
+            autosquash,
             all,
             ..
         } => {
@@ -1153,6 +1157,7 @@ fn integration_preview_in_context(
                 &head,
                 RebaseMode {
                     interactive: *interactive,
+                    autosquash: *autosquash,
                     all: *all,
                 },
             )?;
@@ -1200,9 +1205,14 @@ fn integration_preview_in_context(
                     "applied_commits":applied.clone(), "dropped_commits":dropped.clone(), "changed_paths":changed.clone(), "overlap_paths":overlap.clone(),
                     "requested_staged_paths":requested_staged.clone(), "requested_unstaged_paths":requested.clone(), "requested_untracked_paths":requested_untracked.clone(), "untracked_collisions":collisions.clone()
                 }),
-                Cmd::Rebase { base, all, .. } => serde_json::json!({
+                Cmd::Rebase {
+                    base,
+                    all,
+                    autosquash,
+                    ..
+                } => serde_json::json!({
                     "kind":"integration", "operation":"rebase", "action":"rebase",
-                    "workspace":ws.name(), "path":ws.path(), "base":base, "all":all, "stopped":stopped,
+                    "workspace":ws.name(), "path":ws.path(), "base":base, "all":all, "autosquash":autosquash, "stopped":stopped,
                     "applied_commits":applied.clone(), "dropped_commits":dropped.clone(), "changed_paths":changed.clone(), "overlap_paths":overlap.clone(), "anchors":anchors.clone()
                 }),
                 _ => unreachable!(),
@@ -1269,7 +1279,7 @@ fn machine_action_fields(name: &str) -> &'static [&'static str] {
             "remove",
             "deleteBranch",
         ],
-        "rebasePreview" | "rebase" => &["base", "all"],
+        "rebasePreview" | "rebase" => &["base", "all", "autoSquash"],
         "mergeAbort" | "rebaseAbort" => &["force"],
         "snapshotCreate" => &["archiveRef"],
         "snapshotRestore" => &["snapshotFile", "name"],
@@ -1571,6 +1581,7 @@ fn run(cli: &Cli, out: &mut output::Stdio) -> Result<()> {
         Cmd::Rebase {
             base,
             interactive,
+            autosquash,
             all,
             ..
         } => cmd_rebase(
@@ -1581,6 +1592,7 @@ fn run(cli: &Cli, out: &mut output::Stdio) -> Result<()> {
             out,
             base.as_deref(),
             *interactive,
+            *autosquash,
             *all,
         ),
         Cmd::Snapshot { action } => {
@@ -4787,6 +4799,7 @@ fn cmd_rebase(
     out: &mut output::Stdio,
     base: Option<&str>,
     interactive: bool,
+    autosquash: bool,
     all: bool,
 ) -> Result<()> {
     let ctx = resolve_context(state, cli)?;
@@ -4810,7 +4823,11 @@ fn cmd_rebase(
 
     let onto_head = onto_ws.worktree()?.head()?;
     let head = wt.head()?;
-    let mode = RebaseMode { interactive, all };
+    let mode = RebaseMode {
+        interactive,
+        autosquash,
+        all,
+    };
     let plan = ws.plan_rebase(&wt, &meta, &onto_ws, &onto_head, &head, mode)?;
     let new_edge = ParentEdge {
         name: onto_ws.name().to_string(),
@@ -4832,7 +4849,7 @@ fn cmd_rebase(
             entry.integration = Some(IntegrationState {
                 original_base: former_edge.clone(),
                 target: Some(new_edge.clone()),
-                mode: format!("rebase:interactive={interactive},all={all}"),
+                mode: format!("rebase:interactive={interactive},all={all},autosquash={autosquash}"),
                 squash: None,
             });
         }
@@ -4848,6 +4865,7 @@ fn cmd_rebase(
             &plan,
             RebaseIo {
                 interactive,
+                autosquash,
                 quiet: settings.quiet(),
                 on_output: Some(&mut sink),
             },
@@ -4860,6 +4878,7 @@ fn cmd_rebase(
             &plan,
             RebaseIo {
                 interactive,
+                autosquash,
                 quiet: settings.quiet(),
                 on_output: None,
             },
@@ -8253,6 +8272,7 @@ mod tests {
             Cmd::Rebase {
                 base: Some("root".to_string()),
                 interactive: false,
+                autosquash: false,
                 all: false,
                 resume: false,
                 abort: false,
@@ -8260,8 +8280,35 @@ mod tests {
             },
         );
         assert_eq!(value["plan"]["stopped"], false);
+        assert_eq!(value["plan"]["effects"]["autosquash"], false);
         assert_eq!(value["plan"]["anchors"].as_array().unwrap().len(), 1);
         assert_eq!(value["plan"]["applied_commits"], json!([]));
+    }
+
+    #[test]
+    fn integration_preview_autosquash_includes_local_commits_without_a_base_move() {
+        let fixture = inspection_fixture();
+        std::fs::write(fixture.child.join("child.txt"), "child\n").unwrap();
+        git(&fixture.child, &["add", "child.txt"]);
+        git(&fixture.child, &["commit", "-q", "-m", "child work"]);
+        let value = integration_document(
+            &fixture,
+            "child",
+            Cmd::Rebase {
+                base: None,
+                interactive: false,
+                autosquash: true,
+                all: false,
+                resume: false,
+                abort: false,
+                force: false,
+            },
+        );
+        assert_eq!(value["plan"]["effects"]["autosquash"], true);
+        assert_eq!(
+            value["plan"]["applied_commits"].as_array().unwrap().len(),
+            1
+        );
     }
 
     #[test]
@@ -8382,6 +8429,7 @@ mod tests {
             Cmd::Rebase {
                 base: Some("root".to_string()),
                 interactive: false,
+                autosquash: false,
                 all: false,
                 resume: false,
                 abort: false,
@@ -8446,6 +8494,7 @@ mod tests {
             Cmd::Rebase {
                 base: Some("root".to_string()),
                 interactive: false,
+                autosquash: false,
                 all: false,
                 resume: false,
                 abort: false,
@@ -9211,20 +9260,30 @@ mod tests {
             _ => panic!("expected a rebase command"),
         }
 
-        let named = Cli::parse_from(["subspace", "rebase", "-i", "@parent", "--all"]);
+        let named = Cli::parse_from([
+            "subspace",
+            "rebase",
+            "-i",
+            "@parent",
+            "--all",
+            "--autosquash",
+        ]);
         match &named.command {
             Cmd::Rebase {
                 base,
                 interactive,
+                autosquash,
                 all,
                 ..
             } => {
                 assert_eq!(base.as_deref(), Some("@parent"));
                 assert!(interactive);
+                assert!(*autosquash);
                 assert!(all);
             }
             _ => panic!("expected a rebase command"),
         }
+        assert!(Cli::try_parse_from(["subspace", "rebase", "--continue", "--autosquash"]).is_err());
     }
 
     #[test]

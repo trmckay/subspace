@@ -370,12 +370,14 @@ export const ACTIONS = {
 		fields: {
 			base: Type.Optional(Type.String({ description: "Base workspace name or @sigil." })),
 			all: ALL,
+			autoSquash: Type.Optional(Type.Boolean({ description: "Fold fixup and squash commits into their targets." })),
 		},
 	},
 	rebase: {
 		fields: {
 			base: Type.Optional(Type.String({ description: "Base workspace name or @sigil." })),
 			all: ALL,
+			autoSquash: Type.Optional(Type.Boolean({ description: "Fold fixup and squash commits into their targets." })),
 		},
 	},
 	mergeContinue: { fields: {} },

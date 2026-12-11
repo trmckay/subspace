@@ -14,9 +14,9 @@ lint: node_modules
 	shellcheck scripts/pre-commit scripts/install-pre-commit
 
 test: node_modules
-	cargo test --locked
+	GIT_CONFIG_GLOBAL=/dev/null cargo test --locked
 	cargo build --locked -p subspace-cli
-	SUBSPACE_TEST_CLI="$(CURDIR)/target/debug/subspace" npm test
+	GIT_CONFIG_GLOBAL=/dev/null SUBSPACE_TEST_CLI="$(CURDIR)/target/debug/subspace" npm test
 
 build: node_modules
 	cargo build --locked

@@ -136,6 +136,14 @@ test("treats a recorded branch read as a read and updates as writes", () => {
 	assert.equal(actionEffect({ action: "workspaceBranch", unset: true }), "write");
 });
 
+test("rebase actions pass autosquash only when requested", () => {
+	for (const action of ["rebase", "rebasePreview"] as const) {
+		assert.equal(actionArgs({ action }).includes("--autosquash"), false);
+		assert.equal(actionArgs({ action, autoSquash: true }).includes("--autosquash"), true);
+		assert.ok(ACTION_CAPABILITIES.actions[action]?.fields.includes("autoSquash"));
+	}
+});
+
 test("merge modes pass the full-range flag to the CLI", () => {
 	for (const action of ["merge", "mergePreview"] as const) {
 		assert.equal(actionArgs({ action, mergeSource: "work" }).includes("--all"), false);
