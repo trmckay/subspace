@@ -22,9 +22,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck pkg-config libssl-dev
-      - name: Configure Git identity
-        run: |
-          git config --global user.name "CI Test"
-          git config --global user.email "ci@example.com"
       - name: Check repository
+        env:
+          GIT_AUTHOR_NAME: CI Test
+          GIT_AUTHOR_EMAIL: ci@example.com
+          GIT_COMMITTER_NAME: CI Test
+          GIT_COMMITTER_EMAIL: ci@example.com
         run: make check
