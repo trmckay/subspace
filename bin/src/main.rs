@@ -227,7 +227,7 @@ enum Cmd {
         #[arg(last = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Add a new workspace from a git ref or another workspace.
+    /// Add a new workspace from a git ref or another workspace (default: the HEAD of @current).
     Add {
         #[command(flatten)]
         #[serde(flatten)]
@@ -245,7 +245,7 @@ enum Cmd {
         )]
         parent_of: Option<String>,
     },
-    /// Add a new workspace under the current one. It is an alias for `add --parent=@current`.
+    /// Add a child of the scoped workspace and start at its HEAD unless given a ref.
     Branch {
         #[command(flatten)]
         #[serde(flatten)]
@@ -370,7 +370,7 @@ enum InspectTarget {
 struct AddArgs {
     /// Name for the new workspace.
     name: String,
-    /// Start point: a git ref or @sigil (default: the HEAD of @current).
+    /// Start point: a git ref or @sigil.
     #[serde(rename = "ref")]
     git_ref: Option<String>,
     /// New branch name (default: from the workspace name). Without it, when the ref names an
@@ -805,12 +805,16 @@ fn mutation_effects(state: &GlobalState, cli: &Cli, action: &str) -> Result<serd
                 Cmd::Add {
                     parent, parent_of, ..
                 } => (parent.clone(), parent_of.as_deref()),
+                Cmd::Branch { .. } => (
+                    Some(ctx.scope.require_workspace()?.name().to_string()),
+                    None,
+                ),
                 Cmd::Clone { .. } => {
                     let origin = ctx.scope.require_workspace()?;
                     let meta = project.metadata().read()?;
                     (origin.parent_name(&meta), None)
                 }
-                _ => (Some("@current".to_string()), None),
+                _ => unreachable!(),
             };
             let meta = project.metadata().read()?;
             let parent_name = if let Some(child) = parent_of {
@@ -1493,23 +1497,23 @@ fn run(cli: &Cli, out: &mut output::Stdio) -> Result<()> {
             &hooks,
             out,
             args,
+            &resolve_context(&state, cli)?,
             AddMode::Add {
                 parent: parent.as_deref(),
                 parent_of: parent_of.as_deref(),
+                default_source: None,
             },
         ),
-        Cmd::Branch { args } => cmd_add(
+        Cmd::Branch { args } => cmd_branch(&state, cli, &hooks, out, args),
+        Cmd::Clone { args } => cmd_add(
             &state,
             cli,
             &hooks,
             out,
             args,
-            AddMode::Add {
-                parent: Some("@current"),
-                parent_of: None,
-            },
+            &resolve_context(&state, cli)?,
+            AddMode::Clone,
         ),
-        Cmd::Clone { args } => cmd_add(&state, cli, &hooks, out, args, AddMode::Clone),
         Cmd::Remove {
             target,
             keep_branch,
@@ -3255,26 +3259,27 @@ fn cmd_commits(
 fn resolve_start(
     ctx: &Context,
     state: &GlobalState,
-    project: &Project,
     git_ref: Option<&str>,
+    default_source: Option<&Workspace>,
 ) -> Result<StartPoint> {
     Ok(match git_ref {
         None => {
-            let origin = ctx
-                .origin()?
-                .ok_or_else(|| {
+            let workspace = match default_source {
+                Some(ws) => ws,
+                None => ctx.origin()?.ok_or_else(|| {
                     anyhow::anyhow!(
                         "no start ref given, and not inside a workspace\npass a ref to start from: a branch, a tag, or a SHA"
                     )
-                })?;
-            StartPoint::Commit(origin.worktree()?.resolve_ref("HEAD")?)
+                })?,
+            };
+            StartPoint::Commit(workspace.worktree()?.resolve_ref("HEAD")?)
         }
         Some(r) if r.starts_with('@') => StartPoint::Commit(
             ctx.resolve_target(state, r, TargetScope::SameProject)?
                 .worktree()?
                 .resolve_ref("HEAD")?,
         ),
-        Some(r) => project.anchor_worktree()?.resolve_start(r)?,
+        Some(r) => ctx.scope.project().anchor_worktree()?.resolve_start(r)?,
     })
 }
 
@@ -3302,6 +3307,7 @@ enum AddMode<'a> {
     Add {
         parent: Option<&'a str>,
         parent_of: Option<&'a str>,
+        default_source: Option<&'a Workspace>,
     },
     Clone,
 }
@@ -3340,18 +3346,47 @@ fn select_add_branch(
     Ok(Some(name))
 }
 
+fn cmd_branch(
+    state: &GlobalState,
+    cli: &Cli,
+    hooks: &HookRunner,
+    out: &mut output::Stdio,
+    args: &AddArgs,
+) -> Result<()> {
+    let ctx = resolve_context(state, cli)?;
+    let parent = ctx.scope.require_workspace()?;
+    cmd_add(
+        state,
+        cli,
+        hooks,
+        out,
+        args,
+        &ctx,
+        AddMode::Add {
+            parent: Some(parent.name()),
+            parent_of: None,
+            default_source: Some(parent),
+        },
+    )
+}
+
 fn cmd_add(
     state: &GlobalState,
     cli: &Cli,
     hooks: &HookRunner,
     out: &mut output::Stdio,
     args: &AddArgs,
+    ctx: &Context,
     mode: AddMode<'_>,
 ) -> Result<()> {
     let clone_source = matches!(mode, AddMode::Clone);
-    let (parent, parent_of) = match mode {
-        AddMode::Add { parent, parent_of } => (parent, parent_of),
-        AddMode::Clone => (None, None),
+    let (parent, parent_of, default_source) = match mode {
+        AddMode::Add {
+            parent,
+            parent_of,
+            default_source,
+        } => (parent, parent_of, default_source),
+        AddMode::Clone => (None, None, None),
     };
     let AddArgs {
         name,
@@ -3365,7 +3400,6 @@ fn cmd_add(
     let (branch, detach, staged, unstaged, untracked) =
         (branch.as_deref(), *detach, *staged, *unstaged, *untracked);
 
-    let ctx = resolve_context(state, cli)?;
     let project = ctx.scope.project();
 
     validate_name(name)?;
@@ -3415,16 +3449,12 @@ fn cmd_add(
         bail!("working-tree flags require a source workspace");
     }
 
-    let mut start = if let Some(former_parent) = parent_ws
-        .as_ref()
-        .filter(|_| reparent_child.is_some() && git_ref.is_none())
-    {
-        StartPoint::Commit(former_parent.worktree()?.resolve_ref("HEAD")?)
-    } else if let Some(source) = source.as_ref().filter(|_| git_ref.is_none()) {
-        StartPoint::Commit(source.worktree()?.resolve_ref("HEAD")?)
+    let default_source = if reparent_child.is_some() {
+        parent_ws.as_ref()
     } else {
-        resolve_start(&ctx, state, project, git_ref.as_deref())?
+        source.or(default_source)
     };
+    let mut start = resolve_start(ctx, state, git_ref.as_deref(), default_source)?;
 
     let anchor = project.anchor_worktree()?;
     let settings = cli.settings(io::stdout().is_terminal(), io::stderr().is_terminal());
@@ -5075,9 +5105,11 @@ fn cmd_snapshot_restore(
         hooks,
         out,
         &args,
+        &ctx,
         AddMode::Add {
             parent: None,
             parent_of: None,
+            default_source: None,
         },
     )
 }
