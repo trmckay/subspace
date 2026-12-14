@@ -17,12 +17,8 @@ impl Fixture {
     }
 
     fn run(&self, workspace: Option<&str>, args: &[&str]) -> Value {
-        let mut command = Command::new(common::subspace_binary());
-        command.args(["--json", "--no-interactive"]);
-        if let Some(workspace) = workspace {
-            command.args(["-P", "p", "-w", workspace]);
-        }
-        let output = command
+        let output = Command::new(common::subspace_binary())
+            .args(["--json", "--no-interactive"])
             .args(args)
             .current_dir(
                 workspace
@@ -78,6 +74,43 @@ impl Fixture {
                 .unwrap()
                 .success()
         );
+    }
+}
+
+#[test]
+fn branch_from_a_child_uses_the_selected_parent_and_default_start() {
+    let fixture = Fixture::new();
+    let project = fixture.dir.path().join("p");
+    fixture.run(
+        None,
+        &["project", "init", project.to_str().unwrap(), "--name", "p"],
+    );
+    fixture.commit("main", "base");
+    fixture.run(Some("main"), &["branch", "child"]);
+    fixture.commit("child", "child-only");
+    fixture.commit("main", "main-only");
+    let main = fixture.run(Some("main"), &["inspect", "workspace"]);
+    let child = fixture.run(Some("child"), &["inspect", "workspace"]);
+    assert_ne!(main["head"], child["head"]);
+
+    for (name, reference, start) in [
+        ("sibling", None, &main["head"]),
+        ("from-origin", Some("@current"), &child["head"]),
+    ] {
+        let mut args = vec!["-w", "main", "branch", name];
+        args.extend(reference);
+        let mut preview_args = vec!["--preview"];
+        preview_args.extend_from_slice(&args);
+        let preview = fixture.run(Some("child"), &preview_args);
+        let effects = &preview["plan"]["effects"];
+        assert_eq!(effects["parent"], "main");
+        assert!(!project.join("worktrees").join(name).exists());
+
+        let created = fixture.run(Some("child"), &args);
+        assert_eq!(created["parent"], effects["parent"]);
+        let inspected = fixture.run(Some(name), &["inspect", "workspace"]);
+        assert_eq!(inspected["parent"], created["parent"]);
+        assert_eq!(&inspected["head"], start);
     }
 }
 
