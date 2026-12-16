@@ -2,12 +2,13 @@ import { tmpdir } from "node:os";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { TruncatedText } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { TSchema } from "typebox";
 
-import { ACTION_NAMES, runAction } from "../../lib/ts/index.js";
-import { limitJson, renderToolCall, renderToolResult } from "./helpers.js";
+import { ACTION_NAMES, ACTIONS, runAction } from "../../lib/ts/index.js";
+import type { ActionCall, ActionName } from "../../lib/ts/index.js";
+import { limitJson, renderText, renderToolCall, renderToolResult } from "./helpers.js";
 import type { ResultTruncation } from "./helpers.js";
 
 // The scope flags that each action shares. They select the project and the
@@ -22,19 +23,16 @@ const SCOPE = {
 	workspace: Type.Optional(Type.String({ description: "Workspace name or @sigil." })),
 };
 
+const GIT_ARGS = Type.Optional(Type.Array(Type.String(), { description: "Extra Git arguments forwarded after --." }));
+
 // The typed range fields of `diff` and `log`.
 const RANGE_FIELDS = {
-	from: Type.String({ description: "Required for diff and log. Start workspace name or @sigil." }),
-	to: Type.String({ description: "Required for diff and log. End workspace name or @sigil." }),
+	from: Type.String({ description: "Start workspace name or @sigil." }),
+	to: Type.String({ description: "End workspace name or @sigil." }),
 	output: Type.Optional(StringEnum(["patch", "stat", "nameOnly"] as const, { description: "Git output mode." })),
 	paths: Type.Optional(Type.Array(Type.String(), { description: "Repository-relative paths to include." })),
-	gitArgs: Type.Optional(
-		Type.Array(Type.String(), { description: "Extra Git arguments forwarded after -- for diff, log, or commits." }),
-	),
+	gitArgs: GIT_ARGS,
 };
-
-// One call of the tool: the action name and the fields of that action.
-export type Call = { action: ActionName } & Record<string, unknown>;
 
 type SubspaceToolRun = {
 	action: ActionName;
@@ -100,19 +98,22 @@ function integrationPreviewSummary(action: "merge" | "rebase", value: Record<str
 	return `Preview: ${scope}: ${action}, ${commits}${previewWarnings(plan ?? {})}`;
 }
 
-function workspaceSummary(value: Record<string, unknown>): string | undefined {
-	const name = stringField(value, "name");
-	const files = record(value["files"]);
-	if (!name || !files) return undefined;
-	const changes = ["added", "modified", "renamed", "deleted", "untracked", "unmerged"]
-		.map((status) => [status, files[status]] as const)
+function workspaceSummary(name: string, status: Record<string, unknown>): string {
+	const files = record(status.files);
+	if (!files) return name;
+	const changes = ["unmerged", "added", "modified", "renamed", "deleted", "untracked"]
+		.map((kind) => [kind, files[kind]] as const)
 		.filter((entry): entry is readonly [string, number] => typeof entry[1] === "number" && entry[1] > 0)
-		.map(([status, amount]) => `${amount} ${status}`);
-	changes.push(`${arrayLength(files, "staged")} staged`);
-	return `${name}: ${changes.join(", ")}`;
+		.map(([kind, amount]) => `${amount} ${kind}`);
+	const staged = arrayLength(files, "staged");
+	if (staged > 0) changes.push(`${staged} staged`);
+	const operation = record(status.operation);
+	const kind = operation && stringField(operation, "kind");
+	if (kind) changes.unshift(`${kind.replaceAll("_", " ")} in progress`);
+	return `${name}: ${changes.length > 0 ? changes.join(", ") : "working tree clean"}`;
 }
 
-function resultSummary(action: ActionName | undefined, value: unknown): string {
+function resultSummary(action: ActionName, value: unknown): string {
 	if (Array.isArray(value)) {
 		const noun: Partial<Record<ActionName, string>> = {
 			children: "workspace",
@@ -122,7 +123,7 @@ function resultSummary(action: ActionName | undefined, value: unknown): string {
 			tree: "workspace",
 			snapshotList: "snapshot",
 		};
-		return count(value.length, action ? (noun[action] ?? "result") : "result");
+		return count(value.length, noun[action] ?? "result");
 	}
 	if (typeof value === "string") return value.length > 0 ? preview(value) : "No output";
 	const data = record(value);
@@ -143,16 +144,19 @@ function resultSummary(action: ActionName | undefined, value: unknown): string {
 			return data["value"] === null ? `${setting}: unset` : `${setting}: ${String(data["value"])}`;
 		}
 		case "show":
-			return workspaceSummary(data) ?? "Workspace status returned";
-		case "inspectWorkspace":
-			return `${stringField(data, "project")}/${stringField(data, "name")}`;
+			return workspaceSummary(stringField(data, "name") ?? "Workspace", data);
+		case "inspectWorkspace": {
+			const name = `${stringField(data, "project")}/${stringField(data, "name")}`;
+			const status = record(data.status);
+			return status ? workspaceSummary(name, status) : name;
+		}
 		case "inspectProject":
 			return `${stringField(data, "project")}: project inspection`;
 		case "diff":
 		case "log":
 		case "commits": {
-			const stdout = stringField(data, "stdout") ?? "";
-			return stdout.length === 0 ? "No output" : count(lines(stdout), "output line");
+			const outputLines = lines(stringField(data, "stdout") ?? "");
+			return outputLines === 0 ? "No Git output" : count(outputLines, "output line");
 		}
 		case "projectList":
 			return count(Object.keys(data).length, "project");
@@ -200,9 +204,9 @@ function resultSummary(action: ActionName | undefined, value: unknown): string {
 	return fields.length > 0 ? fields.join(" ") : `${Object.keys(data).length} result fields`;
 }
 
-// One action of the matrix and its fields.
 type Spec = {
-	fields: Record<string, TSchema>;
+	description: string;
+	fields?: Record<string, TSchema>;
 };
 
 const NAME = Type.String({ description: "Name of the project or workspace, or the name to give a new one." });
@@ -215,18 +219,28 @@ const UNSET = Type.Optional(Type.Boolean({ description: "Clear the setting." }))
 const STAGED = Type.Optional(Type.Boolean({ description: "Carry staged changes." }));
 const UNSTAGED = Type.Optional(Type.Boolean({ description: "Carry unstaged changes." }));
 const UNTRACKED = Type.Optional(Type.Boolean({ description: "Carry untracked files." }));
-const FORCE = Type.Optional(
-	Type.Boolean({
-		description:
-			"For remove, remove a dirty or locked worktree. For abort, succeed when Git has no operation in progress.",
-	}),
-);
-const ALL = Type.Optional(
-	Type.Boolean({
-		description:
-			"For merge, select commits since the Git merge base. For rebase, replay every commit ahead of the base.",
-	}),
-);
+const ABORT_FIELDS = {
+	force: Type.Optional(Type.Boolean({ description: "Succeed when Git has no operation in progress." })),
+};
+
+const MERGE_FIELDS = {
+	mergeSource: Type.String({ description: "Source workspace name or @sigil." }),
+	squash: Type.Optional(Type.String({ minLength: 1, description: "Commit message for a squash merge." })),
+	all: Type.Optional(Type.Boolean({ description: "Select commits since the Git merge base." })),
+	staged: STAGED,
+	unstaged: UNSTAGED,
+	untracked: UNTRACKED,
+	remove: Type.Optional(Type.Boolean({ description: "Remove the source workspace after the merge." })),
+	deleteBranch: Type.Optional(
+		Type.Boolean({ description: "Delete the source branch with the workspace. Requires remove." }),
+	),
+};
+
+const REBASE_FIELDS = {
+	base: Type.Optional(Type.String({ description: "Base workspace name or @sigil." })),
+	all: Type.Optional(Type.Boolean({ description: "Replay every commit ahead of the base." })),
+	autoSquash: Type.Optional(Type.Boolean({ description: "Fold fixup and squash commits into their targets." })),
+};
 
 const NEW_WORKSPACE_FIELDS = {
 	name: NAME,
@@ -248,43 +262,50 @@ const NEW_WORKSPACE_FIELDS = {
 	untracked: UNTRACKED,
 };
 
-// Every action of the tool and its fields.
-export const ACTIONS = {
-	current: { fields: {} },
-	path: { fields: {} },
-	root: { fields: {} },
-	parent: { fields: {} },
-	children: { fields: {} },
-	siblings: { fields: {} },
-	default: { fields: { set: SET } },
-	branchPrefix: { fields: { set: SET, unset: UNSET } },
-	workspaceBranch: { fields: { set: SET, unset: UNSET } },
+const TOOLS: Record<ActionName, Spec> = {
+	current: { description: "Get the current Subspace workspace identity." },
+	path: { description: "Get the path to a Subspace workspace or project." },
+	root: { description: "Find the root workspace of the current Subspace workspace tree." },
+	parent: { description: "Find the parent of a Subspace workspace." },
+	children: { description: "List the direct children of a Subspace workspace." },
+	siblings: { description: "List the siblings of a Subspace workspace." },
+	default: { description: "Read or set the default Subspace workspace for a project.", fields: { set: SET } },
+	branchPrefix: {
+		description: "Read, set, or clear a Subspace project's branch prefix.",
+		fields: { set: SET, unset: UNSET },
+	},
+	workspaceBranch: {
+		description: "Read, set, or clear a Subspace workspace's branch setting.",
+		fields: { set: SET, unset: UNSET },
+	},
 	list: {
+		description: "List the workspaces in a Subspace project.",
 		fields: { parents: Type.Optional(Type.Boolean({ description: "Add the parent of each workspace." })) },
 	},
-	show: { fields: {} },
-	inspectWorkspace: { fields: {} },
-	inspectProject: { fields: {} },
-	tree: { fields: {} },
-	diff: { fields: RANGE_FIELDS },
-	log: { fields: RANGE_FIELDS },
+	show: { description: "Summarize the status of Subspace workspaces." },
+	inspectWorkspace: { description: "Inspect a Subspace workspace, including Git status." },
+	inspectProject: { description: "Inspect a Subspace project, including workspace and repair details." },
+	tree: { description: "Show the workspace tree for a Subspace project." },
+	diff: { description: "Show a diff from the workspaces' merge base to the end workspace.", fields: RANGE_FIELDS },
+	log: { description: "Show commits from the workspaces' merge base to the end workspace.", fields: RANGE_FIELDS },
 	commits: {
+		description: "Show the selected Subspace workspace's commits since its stored fork point.",
 		fields: {
 			diff: Type.Optional(Type.Boolean({ description: "Show one diff from the fork point to HEAD." })),
-			gitArgs: Type.Optional(
-				Type.Array(Type.String(), { description: "Extra Git arguments forwarded after -- for diff, log, or commits." }),
-			),
+			gitArgs: GIT_ARGS,
 		},
 	},
-	projectCurrent: { fields: {} },
-	projectList: { fields: {} },
+	projectCurrent: { description: "Get the current Subspace project's name and path." },
+	projectList: { description: "List registered Subspace projects." },
 	projectRemove: {
+		description: "Remove a project from the Subspace registry.",
 		fields: {
 			name: NAME,
 			removeDirectory: Type.Optional(Type.Boolean({ description: "Also delete the directory from disk." })),
 		},
 	},
 	projectRename: {
+		description: "Rename a Subspace project.",
 		fields: {
 			name: NAME,
 			newName: NEW_NAME,
@@ -292,12 +313,14 @@ export const ACTIONS = {
 		},
 	},
 	projectMove: {
+		description: "Move a Subspace project to another directory.",
 		fields: {
 			name: NAME,
 			dir: DIR,
 		},
 	},
 	projectClone: {
+		description: "Clone a Git repository as a Subspace project.",
 		fields: {
 			remote: Type.String({ description: "Remote URL to clone." }),
 			dir: Type.Optional(DIR),
@@ -305,12 +328,14 @@ export const ACTIONS = {
 		},
 	},
 	projectInit: {
+		description: "Initialize a Subspace project at a local path.",
 		fields: {
 			path: Type.String({ description: "Path to the new project directory." }),
 			name: Type.Optional(NAME),
 		},
 	},
 	add: {
+		description: "Add a Subspace workspace. To create a child, pass parent or use subspace_branch.",
 		fields: {
 			...NEW_WORKSPACE_FIELDS,
 			parent: Type.Optional(
@@ -328,138 +353,54 @@ export const ACTIONS = {
 		},
 	},
 	branch: {
+		description: "Create a child of the selected Subspace workspace.",
 		fields: NEW_WORKSPACE_FIELDS,
 	},
 	clone: {
+		description: "Clone the selected Subspace workspace as a sibling.",
 		fields: NEW_WORKSPACE_FIELDS,
 	},
 	remove: {
+		description: "Remove a Subspace workspace.",
 		fields: {
 			target: Type.String({ description: "Workspace name or @sigil." }),
 			keepBranch: Type.Optional(Type.Boolean({ description: "Keep the git branch." })),
 			recursive: Type.Optional(Type.Boolean({ description: "Remove the workspace and its descendants." })),
-			force: FORCE,
+			force: Type.Optional(Type.Boolean({ description: "Remove a dirty or locked worktree." })),
 		},
 	},
 	rename: {
+		description: "Rename a Subspace workspace.",
 		fields: {
 			target: Type.String({ description: "Workspace name or @sigil." }),
 			newName: NEW_NAME,
 		},
 	},
 	repair: {
+		description: "Repair workspace links and metadata. Use dryRun to preview changes.",
 		fields: { dryRun: Type.Optional(Type.Boolean({ description: "Report what changes, and change nothing." })) },
 	},
-	mergePreview: {
-		fields: {
-			mergeSource: Type.String({ description: "Source workspace name or @sigil." }),
-			squash: Type.Optional(Type.String({ minLength: 1, description: "Commit message for a squash merge." })),
-			all: ALL,
-			staged: STAGED,
-			unstaged: UNSTAGED,
-			untracked: UNTRACKED,
-			remove: Type.Optional(Type.Boolean({ description: "Remove the source workspace after the merge." })),
-			deleteBranch: Type.Optional(Type.Boolean({ description: "Delete the source branch with the workspace." })),
-		},
-	},
-	merge: {
-		fields: {
-			mergeSource: Type.String({ description: "Source workspace name or @sigil." }),
-			squash: Type.Optional(Type.String({ minLength: 1, description: "Commit message for a squash merge." })),
-			all: ALL,
-			staged: STAGED,
-			unstaged: UNSTAGED,
-			untracked: UNTRACKED,
-			remove: Type.Optional(Type.Boolean({ description: "Remove the source workspace after the merge." })),
-			deleteBranch: Type.Optional(Type.Boolean({ description: "Delete the source branch with the workspace." })),
-		},
-	},
-	rebasePreview: {
-		fields: {
-			base: Type.Optional(Type.String({ description: "Base workspace name or @sigil." })),
-			all: ALL,
-			autoSquash: Type.Optional(Type.Boolean({ description: "Fold fixup and squash commits into their targets." })),
-		},
-	},
-	rebase: {
-		fields: {
-			base: Type.Optional(Type.String({ description: "Base workspace name or @sigil." })),
-			all: ALL,
-			autoSquash: Type.Optional(Type.Boolean({ description: "Fold fixup and squash commits into their targets." })),
-		},
-	},
-	mergeContinue: { fields: {} },
-	mergeAbort: { fields: { force: FORCE } },
-	rebaseContinue: { fields: {} },
-	rebaseAbort: { fields: { force: FORCE } },
+	mergePreview: { description: "Preview a Subspace workspace merge without applying it.", fields: MERGE_FIELDS },
+	merge: { description: "Merge a source Subspace workspace into the selected workspace.", fields: MERGE_FIELDS },
+	rebasePreview: { description: "Preview a Subspace workspace rebase without applying it.", fields: REBASE_FIELDS },
+	rebase: { description: "Rebase a Subspace workspace onto its parent or the given base.", fields: REBASE_FIELDS },
+	mergeContinue: { description: "Continue an in-progress Subspace merge." },
+	mergeAbort: { description: "Abort an in-progress Subspace merge.", fields: ABORT_FIELDS },
+	rebaseContinue: { description: "Continue an in-progress Subspace rebase." },
+	rebaseAbort: { description: "Abort an in-progress Subspace rebase.", fields: ABORT_FIELDS },
 	snapshotCreate: {
+		description: "Archive a Subspace workspace as a snapshot.",
 		fields: { archiveRef: Type.Optional(Type.String({ description: "Git ref or @sigil to archive." })) },
 	},
-	snapshotList: { fields: {} },
+	snapshotList: { description: "List available Subspace snapshots." },
 	snapshotRestore: {
+		description: "Restore a Subspace snapshot as a workspace.",
 		fields: {
 			snapshotFile: Type.String({ description: "Snapshot path, or a file name in the snapshots directory." }),
 			name: Type.Optional(NAME),
 		},
 	},
-} satisfies Record<string, Spec>;
-
-export type ActionName = keyof typeof ACTIONS;
-
-type RegisteredTool = {
-	name: "subspace";
-	actions: readonly ActionName[];
-	executionMode: "sequential";
 };
-
-export const REGISTERED_TOOLS: readonly RegisteredTool[] = [
-	{ name: "subspace", actions: Object.keys(ACTIONS) as ActionName[], executionMode: "sequential" },
-];
-
-// The fields of the selected actions, merged into one property set. Each
-// field names its actions and marks the actions that require it. This keeps
-// the flat, provider-compatible schema clear about valid action-field pairs.
-function flatFields(actions: readonly ActionName[]): Record<string, TSchema> {
-	const uses = new Map<string, { schema: TSchema; actions: string[]; required: Set<string> }>();
-	for (const action of actions) {
-		const spec = ACTIONS[action] as Spec;
-		const required = new Set<string>(Type.Object(spec.fields).required ?? []);
-		for (const [key, schema] of Object.entries(spec.fields)) {
-			const use = uses.get(key);
-			if (use && JSON.stringify(use.schema) !== JSON.stringify(schema))
-				throw new Error(`The ${key} field has two different schemas, one of them from ${action}.`);
-			const entry = use ?? { schema, actions: [], required: new Set<string>() };
-			entry.actions.push(action);
-			if (required.has(key)) entry.required.add(action);
-			uses.set(key, entry);
-		}
-	}
-	return Object.fromEntries(
-		[...uses].map(([key, use]) => {
-			const labels = use.actions.map((action) => `${action}${use.required.has(action) ? " (required)" : ""}`);
-			const schema = use.schema as TSchema & { description?: unknown };
-			const description = typeof schema.description === "string" ? ` ${schema.description}` : "";
-			return [key, Type.Optional({ ...schema, description: `Actions: ${labels.join(", ")}.${description}` })];
-		}),
-	);
-}
-
-// The parameter schema stays flat because provider mappers do not all accept
-// an action union. Field descriptions expose every valid action-field pair.
-export function actionParams(actions: readonly ActionName[]): TSchema {
-	return Type.Object(
-		{
-			action: StringEnum(actions, {
-				description: "The Subspace operation. Each other field names the actions that accept it.",
-			}),
-			...SCOPE,
-			...flatFields(actions),
-		},
-		{ description: "One Subspace operation. Common scope fields work with every action." },
-	);
-}
-
-export const Params = actionParams(Object.keys(ACTIONS) as ActionName[]);
 
 // The error object of a failed CLI result.
 export type CliError = { code: string; message: string; details?: unknown };
@@ -545,22 +486,21 @@ function outputRun(
 	return { text: cut.text, result, stderr, args, code, ...(cut.truncated ? { truncated: cut.truncated } : {}) };
 }
 
-// Registers the Subspace tool with its local TypeScript binding.
-export default function (pi: ExtensionAPI, dependencies: Dependencies = {}): void {
+function registerAction(pi: ExtensionAPI, action: ActionName, binding: SubspaceToolBinding): void {
+	const suffix = action.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
+	const name = `subspace_${suffix}`;
+	const command = `subspace ${ACTIONS[action].arguments.join(" ")}`;
+	const git = action === "diff" || action === "log" || action === "commits";
+	const { description, fields } = TOOLS[action];
 	pi.registerTool({
-		name: "subspace",
-		label: "Subspace",
-		description: "Run one Subspace operation and return its JSON result.",
-		promptSnippet: "Run Subspace operations",
-		promptGuidelines: [
-			"Pass only fields whose description names the selected action. Required fields are marked (required).",
-			"For diff and log, pass both from and to. Both compare from their merge base.",
-			"For add, pass parent to create a child. Without parent or parentOf, add creates a root workspace. ref selects its Git start point. branch selects its Git branch. Neither sets its parent.",
-		],
-		parameters: actionParams(Object.keys(ACTIONS) as ActionName[]),
+		name,
+		label: `Subspace ${suffix.replaceAll("_", " ")}`,
+		description,
+		promptSnippet: description,
+		parameters: Type.Object({ ...SCOPE, ...fields }, { additionalProperties: false }),
 		executionMode: "sequential",
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			const call = params as Call;
+			const call: ActionCall = { ...params, action };
 			const options: RunOptions = {
 				exec: (command, args, runOptions) =>
 					pi.exec(
@@ -575,7 +515,6 @@ export default function (pi: ExtensionAPI, dependencies: Dependencies = {}): voi
 			};
 			let run: SubspaceToolRun;
 			try {
-				const binding = dependencies.subspaceToolBinding ?? { ACTION_NAMES, runAction };
 				if (!binding.ACTION_NAMES.includes(call.action)) throw new Error(`The binding has no ${call.action} action.`);
 				const selected =
 					call.action !== "path" && typeof call.project === "string"
@@ -629,29 +568,26 @@ export default function (pi: ExtensionAPI, dependencies: Dependencies = {}): voi
 				},
 			};
 		},
-		renderCall(args, theme, context) {
-			return new Text(
-				renderToolCall("subspace", args as Record<string, unknown>, theme, { expanded: context.expanded }),
-				0,
-				0,
-			);
+		renderCall(args, theme, { expanded, lastComponent }) {
+			const text = renderToolCall(command, args, theme, expanded);
+			return expanded ? renderText(text, lastComponent) : new TruncatedText(text);
 		},
-		renderResult(result, { expanded, isPartial }, theme, context) {
-			if (isPartial) return new Text("", 0, 0);
-			const details = result.details as { action?: ActionName; truncated?: Truncated } | undefined;
-			return new Text(
-				renderToolResult(result, theme, {
-					expanded,
-					isPartial,
-					isError: context.isError,
-					summary: (value) => {
-						const envelope = record(value);
-						return resultSummary(details?.action, envelope && "result" in envelope ? envelope.result : value);
-					},
-				}),
-				0,
-				0,
-			);
+		renderResult(result, { expanded, isPartial }, theme, { isError, lastComponent }) {
+			const text = isPartial
+				? ""
+				: renderToolResult(result, theme, {
+						expanded,
+						isError,
+						git,
+						summary: (value) => resultSummary(action, value),
+					});
+			return renderText(expanded && text ? `\n${text}` : text, lastComponent);
 		},
 	});
+}
+
+// Registers one Pi tool per action of the local TypeScript binding.
+export default function (pi: ExtensionAPI, dependencies: Dependencies = {}): void {
+	const binding = dependencies.subspaceToolBinding ?? { ACTION_NAMES, runAction };
+	for (const action of ACTION_NAMES) registerAction(pi, action, binding);
 }
