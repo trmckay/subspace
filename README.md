@@ -12,9 +12,9 @@ Install with cargo
 cargo install --locked --path bin
 ```
 
-### Pi tool
+### Pi tools
 
-Build the Pi tool and its TypeScript binding:
+Build the Pi tools and their TypeScript binding:
 
 ```sh
 npm ci
@@ -26,6 +26,10 @@ Load the package in Pi:
 ```sh
 pi install /absolute/path/to/subspace
 ```
+
+Pi exposes a separate `subspace_*` tool for each operation.
+For example, `subspace_inspect_workspace` runs `subspace inspect workspace`.
+Pass the operation's parameters directly. There is no `action` parameter.
 
 ## Rebase with autosquash
 
@@ -39,8 +43,8 @@ subspace rebase --autosquash --preview
 subspace rebase --autosquash
 ```
 
-The Pi tool accepts `autoSquash: true` on `rebasePreview` and `rebase`.
-Recovery actions (`rebaseContinue` and `rebaseAbort`) do not take this option.
+In Pi, `subspace_rebase_preview` and `subspace_rebase` accept `autoSquash: true`.
+`subspace_rebase_continue` and `subspace_rebase_abort` do not accept this option.
 
 ## Forward Git arguments
 
@@ -54,6 +58,5 @@ subspace commits -- --format=%s
 subspace commits --diff -- --name-only
 ```
 
-The Pi tool accepts a `gitArgs` string array on `diff`, `log`, and `commits`.
-For example, `{ "action": "log", "from": "main", "to": "topic", "gitArgs": ["--format=%s"] }` forwards `--format=%s` after `--`.
-It does not accept `gitArgs` on rebase, merge, or other actions.
+In Pi, only `subspace_diff`, `subspace_log`, and `subspace_commits` accept a `gitArgs` string array.
+For example, pass `{ "from": "main", "to": "topic", "gitArgs": ["--format=%s"] }` to `subspace_log`.
