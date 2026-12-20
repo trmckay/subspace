@@ -10,6 +10,7 @@ use crate::{
     error::{Error, Result},
     git::GitStatus,
     github::Gh,
+    hook::{HookRunner, Kind, Phase, workspace_fields},
     metadata::{ParentEdge, ProjectMeta, WorkspaceMeta},
     name::is_valid_name,
     project::{Project, ProjectLock},
@@ -151,6 +152,15 @@ fn classify_parent_status(
     Ok(ParentStatus::Rewritten { dropped })
 }
 
+/// A completed workspace rename, even when the post hook fails.
+#[derive(Debug)]
+pub struct RenameOutcome {
+    /// The workspace under its new name.
+    pub workspace: Workspace,
+    /// The post hook result. A failure does not undo the rename.
+    pub post_hook: Result<()>,
+}
+
 /// Validates a workspace name. Fails with [`Error::InvalidName`] unless the name starts with an
 /// ASCII letter, digit, or underscore and continues with those characters or hyphens.
 pub fn validate_name(name: &str) -> Result<()> {
@@ -225,6 +235,65 @@ impl Workspace {
     pub fn worktree(&self) -> Result<Worktree> {
         let path = self.path();
         Worktree::get(&path).ok_or_else(|| Error::NotAWorktree(path.to_string_lossy().into_owned()))
+    }
+
+    /// Renames this workspace, preserving its branch and moving its metadata and state.
+    ///
+    /// Runs the pre hook before locking the project, then checks the destination again under the
+    /// lock. After the changes complete and the lock drops, calls `on_renamed` and runs the post
+    /// hook. Both hooks receive the same old and new identities.
+    /// An outer error means the rename did not complete, but an I/O error may leave partial changes.
+    pub fn rename(
+        &self,
+        new_name: &str,
+        hooks: &HookRunner,
+        lock_holder: &str,
+        on_renamed: impl FnOnce(&Workspace),
+    ) -> Result<RenameOutcome> {
+        validate_name(self.name())?;
+        validate_name(new_name)?;
+
+        let project = self.project();
+        let workspace = Workspace::new(project.clone(), new_name.to_string());
+        // Reject an occupied destination before running the pre hook. Check again under the lock
+        // because another operation can claim the destination while the hook runs unlocked.
+        let ensure_target_free = || -> Result<()> {
+            if workspace.path().exists() {
+                return Err(Error::WorkspaceExists(new_name.to_string()));
+            }
+            if workspace.state_path().exists() {
+                return Err(Error::WorkspaceStateExists(workspace.state_path()));
+            }
+            Ok(())
+        };
+        ensure_target_free()?;
+
+        // Both phases run the same fields, built from the tree as it stands before the change.
+        let fields = workspace_fields(&workspace)
+            .previous(self.name())
+            .previous_path(self.path().to_string_lossy());
+        hooks.run(Kind::WorkspaceRename, Phase::Pre, &fields)?;
+
+        let lock = project.lock(lock_holder)?;
+        ensure_target_free()?;
+        std::fs::rename(self.path(), workspace.path())?;
+        workspace.worktree()?.repair(&lock)?;
+        project.metadata().update(&lock, |meta| {
+            meta.rename_workspace(self.name(), new_name);
+            Ok(())
+        })?;
+        let old_state = self.state_path();
+        if old_state.exists() {
+            std::fs::rename(old_state, workspace.state_path())?;
+        }
+        drop(lock);
+
+        on_renamed(&workspace);
+        let post_hook = hooks.run(Kind::WorkspaceRename, Phase::Post, &fields);
+        Ok(RenameOutcome {
+            workspace,
+            post_hook,
+        })
     }
 
     /// The pull request number of the branch that this workspace has checked out. It is `None` when
@@ -1432,6 +1501,143 @@ mod tests {
             },
         );
         meta
+    }
+
+    #[test]
+    fn rename_completes_before_a_failed_post_hook() {
+        let (_dir, parent, child, fork) = parent_child();
+        let project = parent.project();
+        project
+            .metadata()
+            .update(&project.lock("setup").unwrap(), |meta| {
+                *meta = meta_with_edge(fork.clone());
+                meta.default = Some(child.name().to_string());
+                Ok(())
+            })
+            .unwrap();
+        std::fs::create_dir_all(child.state_path()).unwrap();
+        std::fs::write(child.state_path().join("note"), "keep me").unwrap();
+        let head = rev(&child.path(), "HEAD");
+        let next = Workspace::new(project.clone(), "next".to_string());
+        let hooks = serde_json::from_value(serde_json::json!({
+            "workspace_rename_pre": "workspace_rename_pre {project}/{previous} {project}/{workspace}",
+            "workspace_rename_post": "workspace_rename_post {project}/{previous} {project}/{workspace}",
+        }))
+        .unwrap();
+        let old = child.clone();
+        let new = next.clone();
+        let phases = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let observed = Rc::clone(&phases);
+        let hooks = HookRunner::with_exec(
+            hooks,
+            Box::new(move |command, env| {
+                let (event, identity) = command.split_once(' ').unwrap();
+                assert_eq!(identity, "proj/child proj/next");
+                assert!(
+                    env.iter()
+                        .any(|(key, value)| key == "WORKSPACE_NAME" && value == "next")
+                );
+                let _lock = old.project().lock("hook").unwrap();
+                match event {
+                    "workspace_rename_pre" => {
+                        observed.borrow_mut().push(Phase::Pre);
+                        assert!(old.path().is_dir());
+                        assert!(old.state_path().join("note").is_file());
+                        assert!(!new.path().exists());
+                        Ok(())
+                    }
+                    "workspace_rename_post" => {
+                        observed.borrow_mut().push(Phase::Post);
+                        assert!(!old.path().exists());
+                        assert!(!old.state_path().exists());
+                        assert!(new.path().is_dir());
+                        assert_eq!(
+                            std::fs::read_to_string(new.state_path().join("note")).unwrap(),
+                            "keep me"
+                        );
+                        Err("post failed".to_string())
+                    }
+                    _ => panic!("unexpected rename hook command: {command}"),
+                }
+            }),
+        );
+
+        let renamed = child.rename(next.name(), &hooks, "test", |_| {}).unwrap();
+
+        assert_eq!(*phases.borrow(), [Phase::Pre, Phase::Post]);
+        assert_eq!(renamed.workspace, next);
+        assert!(
+            matches!(renamed.post_hook, Err(Error::HookFailed { event, .. }) if event == "workspace_rename_post")
+        );
+        let meta = project.metadata().read().unwrap();
+        assert_eq!(meta.default.as_deref(), Some(next.name()));
+        assert!(!meta.workspaces.contains_key(child.name()));
+        let edge = next.parent_edge(&meta).unwrap();
+        assert_eq!(edge.name, parent.name());
+        assert_eq!(edge.base, fork);
+        assert_eq!(rev(&next.path(), "HEAD"), head);
+        assert_eq!(
+            next.worktree().unwrap().get_branch().as_deref(),
+            Some("child")
+        );
+        let inventoried = std::process::Command::new("git")
+            .arg("-C")
+            .arg(parent.path())
+            .args(["worktree", "list", "--porcelain", "-z"])
+            .output()
+            .unwrap();
+        assert!(inventoried.status.success());
+        assert!(
+            String::from_utf8_lossy(&inventoried.stdout)
+                .split('\0')
+                .any(|field| {
+                    field.strip_prefix("worktree ").is_some_and(|path| {
+                        Path::new(path).canonicalize().ok()
+                            == Some(next.path().canonicalize().unwrap())
+                    })
+                })
+        );
+    }
+
+    #[test]
+    fn rename_stops_before_changes_when_the_pre_hook_refuses() {
+        let (_dir, _parent, child, _fork) = parent_child();
+        let hooks = serde_json::from_str(
+            r#"{"workspace_rename_pre":"pre", "workspace_rename_post":"post"}"#,
+        )
+        .unwrap();
+        let hooks = HookRunner::with_exec(
+            hooks,
+            Box::new(|command, _| {
+                assert_eq!(command, "pre");
+                Err("refused".to_string())
+            }),
+        );
+        let result = child.rename("next", &hooks, "test", |_| panic!("rename completed"));
+        assert!(matches!(result, Err(Error::HookFailed { .. })));
+        assert!(child.path().is_dir());
+        assert!(!child.project().worktrees_path().join("next").exists());
+    }
+
+    #[test]
+    fn rename_rechecks_destination_state_after_the_pre_hook() {
+        let (_dir, _parent, child, _fork) = parent_child();
+        let next = Workspace::new(child.project().clone(), "next".to_string());
+        let destination_state = next.state_path();
+        let hooks = serde_json::from_str(r#"{"workspace_rename_pre":"pre"}"#).unwrap();
+        let hooks = HookRunner::with_exec(
+            hooks,
+            Box::new(move |_, _| {
+                std::fs::create_dir_all(&destination_state).unwrap();
+                Ok(())
+            }),
+        );
+        let result = child.rename(next.name(), &hooks, "test", |_| panic!("rename completed"));
+        assert!(
+            matches!(result, Err(Error::WorkspaceStateExists(path)) if path == next.state_path())
+        );
+        assert!(child.path().is_dir());
+        assert!(!next.path().exists());
     }
 
     #[test]
