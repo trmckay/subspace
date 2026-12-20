@@ -257,16 +257,13 @@ enum Cmd {
         #[serde(flatten)]
         args: AddArgs,
     },
-    /// Remove a workspace worktree.
+    /// Remove one workspace worktree and reparent its children.
     Remove {
         /// Workspace name, project/workspace, or @sigil.
         target: String,
         /// Keep the git branch after removing the worktree.
         #[arg(long)]
         keep_branch: bool,
-        /// Remove workspace and all descendants.
-        #[arg(short, long)]
-        recursive: bool,
         /// Remove the worktree even when it is dirty or locked.
         #[arg(long)]
         force: bool,
@@ -838,20 +835,14 @@ fn mutation_effects(state: &GlobalState, cli: &Cli, action: &str) -> Result<serd
         Cmd::Remove {
             target,
             keep_branch,
-            recursive,
             force,
         } => {
             let ws = resolve_workspace(state, cli, target)?;
             let project = ws.project();
-            let targets = if *recursive {
-                WorkspaceTree::from_workspace(&ws)?.post_order(&ws)
-            } else {
-                vec![ws.clone()]
-            };
             let meta = project.metadata().read()?;
-            let plan = plan_reparents(&targets, &meta)?;
+            let plan = plan_reparents(std::slice::from_ref(&ws), &meta)?;
             Ok(
-                serde_json::json!({"kind":"workspace", "operation":"remove", "project":project.name(), "targets":targets.iter().map(|ws| serde_json::json!({"name":ws.name(),"path":ws.path(),"branch":ws.worktree().ok().and_then(|wt| wt.get_branch())})).collect::<Vec<_>>(), "delete_branch":!*keep_branch, "force":force, "reparented":plan.reparented().map(|(child,parent)| serde_json::json!({"workspace":child,"parent":parent})).collect::<Vec<_>>() }),
+                serde_json::json!({"kind":"workspace", "operation":"remove", "project":project.name(), "target":{"name":ws.name(),"path":ws.path(),"branch":ws.worktree().ok().and_then(|wt| wt.get_branch())}, "delete_branch":!*keep_branch, "force":force, "reparented":plan.reparented().map(|(child,parent)| serde_json::json!({"workspace":child,"parent":parent})).collect::<Vec<_>>() }),
             )
         }
         Cmd::Rename { target, new_name } => {
@@ -1269,7 +1260,7 @@ fn machine_action_fields(name: &str) -> &'static [&'static str] {
             "unstaged",
             "untracked",
         ],
-        "remove" => &["target", "keepBranch", "recursive", "force"],
+        "remove" => &["target", "keepBranch", "force"],
         "rename" => &["target", "newName"],
         "repair" => &["dryRun"],
         "mergePreview" | "merge" => &[
@@ -1517,7 +1508,6 @@ fn run(cli: &Cli, out: &mut output::Stdio) -> Result<()> {
         Cmd::Remove {
             target,
             keep_branch,
-            recursive,
             force,
         } => cmd_remove(
             &state,
@@ -1527,7 +1517,6 @@ fn run(cli: &Cli, out: &mut output::Stdio) -> Result<()> {
             out,
             target,
             *keep_branch,
-            *recursive,
             *force,
         ),
         Cmd::Rename { target, new_name } => cmd_rename(&state, cli, &hooks, out, target, new_name),
@@ -3668,87 +3657,71 @@ fn removal_fields(
     (removed, reparented)
 }
 
-/// The workspace removals that Git confirmed, with their metadata changes and pending post hooks.
-struct ConfirmedRemovals {
-    removed: Vec<machine::RemovedWorkspaceJson>,
+/// The removed worktree, with its metadata changes and pending post hooks.
+struct ConfirmedRemoval {
+    removed: machine::RemovedWorkspaceJson,
     reparented: Vec<(String, Option<String>)>,
     pending: Vec<(HookKind, Fields)>,
-    failures: Vec<String>,
 }
 
-/// Removes each target worktree and changes metadata only after Git confirms that removal.
-fn remove_confirmed_workspaces(
+/// Removes the target worktree and changes metadata only after Git confirms that removal.
+fn remove_confirmed_workspace(
     lock: &ProjectLock,
-    project: &Project,
-    targets: &[Workspace],
+    ws: &Workspace,
     delete_branch: bool,
     force: bool,
-) -> Result<ConfirmedRemovals> {
-    let mut removed = Vec::new();
-    let mut reparented = Vec::new();
-    let mut pending = Vec::new();
-    let mut failures = Vec::new();
-    for ws in targets {
-        let wt = match ws.worktree() {
-            Ok(wt) => wt,
-            Err(error) => {
-                failures.push(format!("{}: {error:#}", ws.full_name()));
-                continue;
-            }
-        };
-        let branch = wt.get_branch();
-        if let Err(error) = wt.remove_worktree(lock, force) {
-            failures.push(format!("{}: {error:#}", ws.full_name()));
-            continue;
-        }
+) -> Result<ConfirmedRemoval> {
+    let project = ws.project();
+    let removal_error =
+        |error: Error| anyhow::anyhow!("failed to remove {}: {error:#}", ws.full_name());
+    let wt = ws.worktree().map_err(removal_error)?;
+    let branch = wt.get_branch();
+    wt.remove_worktree(lock, force).map_err(removal_error)?;
 
-        let meta = project.metadata().read()?;
-        let plan = plan_reparents(std::slice::from_ref(ws), &meta)?;
-        let (removed_fields, reparented_fields) =
-            removal_fields(project, std::slice::from_ref(ws), &meta, &plan);
-        project.metadata().update(lock, |meta| {
-            plan.apply(meta);
-            meta.workspaces.remove(ws.name());
-            Ok(())
-        })?;
+    let meta = project.metadata().read()?;
+    let plan = plan_reparents(std::slice::from_ref(ws), &meta)?;
+    let (removed_fields, reparented_fields) =
+        removal_fields(project, std::slice::from_ref(ws), &meta, &plan);
+    project.metadata().update(lock, |meta| {
+        plan.apply(meta);
+        meta.workspaces.remove(ws.name());
+        Ok(())
+    })?;
 
-        let mut deleted_branch = None;
-        if delete_branch && let Some(branch_name) = branch.clone() {
-            match project.delete_branch(lock, &branch_name) {
-                Ok(()) => deleted_branch = Some(branch_name),
-                Err(e) => eprintln!("git branch delete failed: {}", e),
-            }
+    let mut deleted_branch = None;
+    if delete_branch && let Some(branch_name) = branch.clone() {
+        match project.delete_branch(lock, &branch_name) {
+            Ok(()) => deleted_branch = Some(branch_name),
+            Err(e) => eprintln!("git branch delete failed: {}", e),
         }
-        let ws_state = ws.state_path();
-        if ws_state.exists() {
-            std::fs::remove_dir_all(&ws_state)?;
-        }
-        removed.push(machine::RemovedWorkspaceJson {
-            workspace: ws.name().to_string(),
-            path: ws.path().display().to_string(),
-            branch,
-            deleted_branch,
-        });
-        reparented.extend(
-            plan.reparented()
-                .map(|(child, parent)| (child.to_string(), parent.map(str::to_string))),
-        );
-        pending.extend(
-            removed_fields
-                .into_iter()
-                .map(|fields| (HookKind::WorkspaceRemove, fields)),
-        );
-        pending.extend(
+    }
+    let ws_state = ws.state_path();
+    if ws_state.exists() {
+        std::fs::remove_dir_all(&ws_state)?;
+    }
+    let removed = machine::RemovedWorkspaceJson {
+        workspace: ws.name().to_string(),
+        path: ws.path().display().to_string(),
+        branch,
+        deleted_branch,
+    };
+    let reparented = plan
+        .reparented()
+        .map(|(child, parent)| (child.to_string(), parent.map(str::to_string)))
+        .collect();
+    let pending = removed_fields
+        .into_iter()
+        .map(|fields| (HookKind::WorkspaceRemove, fields))
+        .chain(
             reparented_fields
                 .into_iter()
                 .map(|fields| (HookKind::WorkspaceReparent, fields)),
-        );
-    }
-    Ok(ConfirmedRemovals {
+        )
+        .collect();
+    Ok(ConfirmedRemoval {
         removed,
         reparented,
         pending,
-        failures,
     })
 }
 
@@ -3761,104 +3734,52 @@ fn cmd_remove<R: io::Write, D: io::Write, M: io::Write>(
     out: &mut output::Channel<R, D, M>,
     target: &str,
     keep_branch: bool,
-    recursive: bool,
     force: bool,
 ) -> Result<()> {
     let target_ws = resolve_workspace(state, cli, target)?;
     let project = target_ws.project();
     let scope = Scope::Workspace(target_ws.clone());
-    let delete_branch = !keep_branch;
-
-    // This runs twice: once for the prompt, and again under the lock. The prompt runs with no lock,
-    // and the tree can change under it.
-    let subtree = |ws: &Workspace| -> Result<Vec<Workspace>> {
-        Ok(if recursive {
-            WorkspaceTree::from_workspace(ws)?.post_order(ws)
-        } else {
-            vec![ws.clone()]
-        })
-    };
-    let targets = subtree(&target_ws)?;
 
     if settings.interactive {
-        let names: Vec<String> = targets.iter().map(|ws| ws.full_name()).collect();
-        let prompt = if targets.len() > 1 {
-            format!(
-                "remove {} workspaces ({})? [y/N] ",
-                targets.len(),
-                names.join(", ")
-            )
-        } else {
-            format!("remove {}? [y/N] ", names[0])
-        };
+        let name = target_ws.full_name();
         if report_declined(
-            confirm(settings, &prompt)?,
-            &format!("{} was not removed", names[0]),
+            confirm(settings, &format!("remove {name}? [y/N] "))?,
+            &format!("{name} was not removed"),
             out,
         ) {
             return Ok(());
         }
     }
 
-    // The pre hooks run before the lock, and every one of them runs before the first change. The
-    // locked pass plans again, because these reads take no lock, and bails if the plan it finds
-    // there differs from this one.
-    let (pre_removed, pre_reparented) = {
+    // Pre hooks run before the lock. Check their plan again once the lock is held.
+    let planned_fields = || -> Result<_> {
         let meta = project.metadata().read()?;
-        if let Some(default_name) = &meta.default
-            && targets.iter().any(|ws| ws.name() == default_name)
-        {
+        if meta.default.as_deref() == Some(target_ws.name()) {
             return Err(Error::IsDefaultWorkspace.into());
         }
-        let plan = plan_reparents(&targets, &meta)?;
-        removal_fields(project, &targets, &meta, &plan)
+        let target = std::slice::from_ref(&target_ws);
+        let plan = plan_reparents(target, &meta)?;
+        Ok(removal_fields(project, target, &meta, &plan))
     };
-    for fields in &pre_removed {
+    let before = planned_fields()?;
+    for fields in &before.0 {
         hooks.run(HookKind::WorkspaceRemove, Phase::Pre, fields)?;
     }
-    for fields in &pre_reparented {
+    for fields in &before.1 {
         hooks.run(HookKind::WorkspaceReparent, Phase::Pre, fields)?;
     }
 
     let lock = project.lock(&lock_holder(&scope, &cli.command))?;
-    let now = subtree(&target_ws)?;
-    if now
-        .iter()
-        .map(Workspace::name)
-        .ne(targets.iter().map(Workspace::name))
-    {
+    if planned_fields()? != before {
         bail!("workspaces changed since the removal was planned\nrun it again");
     }
-    let meta = project.metadata().read()?;
-    if let Some(default_name) = &meta.default
-        && targets.iter().any(|ws| ws.name() == default_name)
-    {
-        return Err(Error::IsDefaultWorkspace.into());
-    }
-    let plan = plan_reparents(&targets, &meta)?;
-    let (removed_fields, reparented_fields) = removal_fields(project, &targets, &meta, &plan);
-    if (removed_fields.as_slice(), reparented_fields.as_slice())
-        != (pre_removed.as_slice(), pre_reparented.as_slice())
-    {
-        bail!("workspaces changed since the removal was planned\nrun it again");
-    }
-
-    let ConfirmedRemovals {
+    let ConfirmedRemoval {
         removed,
         reparented,
         pending,
-        mut failures,
-    } = remove_confirmed_workspaces(&lock, project, &targets, delete_branch, force)?;
-
+    } = remove_confirmed_workspace(&lock, &target_ws, !keep_branch, force)?;
     drop(lock);
-
-    let hooks_result = run_post_hooks(hooks, &pending);
-    if let Err(error) = hooks_result {
-        failures.push(error.to_string());
-    }
-    if !failures.is_empty() {
-        bail!("failed to remove workspaces:\n{}", failures.join("\n"));
-    }
+    run_post_hooks(hooks, &pending)?;
 
     if out.json() {
         let reparented = reparented
@@ -5889,14 +5810,7 @@ mod tests {
             vec!["subspace", "add", "work", "--parent-of", "child"],
             vec!["subspace", "branch", "work"],
             vec!["subspace", "remove", "work"],
-            vec![
-                "subspace",
-                "remove",
-                "work",
-                "--keep-branch",
-                "--recursive",
-                "--force",
-            ],
+            vec!["subspace", "remove", "work", "--keep-branch", "--force"],
             vec!["subspace", "rename", "work", "next"],
             vec!["subspace", "repair"],
             vec!["subspace", "repair", "--dry-run"],
@@ -5905,6 +5819,16 @@ mod tests {
             assert!(
                 json_supported(&Cli::parse_from(&argv).command),
                 "{argv:?} has no machine result"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_remove_rejects_recursive_flags() {
+        for flag in ["--recursive", "-r"] {
+            let result = Cli::try_parse_from(["subspace", "remove", "work", flag]);
+            assert!(
+                matches!(result, Err(error) if error.kind() == clap::error::ErrorKind::UnknownArgument)
             );
         }
     }
@@ -5989,24 +5913,15 @@ mod tests {
     }
 
     #[test]
-    /// A recursive removal names every deleted workspace, each new parent, and each killed session.
-    fn workspace_machine_remove_lists_every_removed_resource() {
+    fn workspace_machine_remove_reports_one_removed_workspace() {
         let value = to_value(&machine::WorkspaceRemovedJson {
             project: "tide",
-            removed: vec![
-                machine::RemovedWorkspaceJson {
-                    workspace: "child".to_string(),
-                    path: "/p/tide/child".to_string(),
-                    branch: Some("child".to_string()),
-                    deleted_branch: Some("child".to_string()),
-                },
-                machine::RemovedWorkspaceJson {
-                    workspace: "work".to_string(),
-                    path: "/p/tide/work".to_string(),
-                    branch: None,
-                    deleted_branch: None,
-                },
-            ],
+            removed: machine::RemovedWorkspaceJson {
+                workspace: "work".to_string(),
+                path: "/p/tide/work".to_string(),
+                branch: Some("work".to_string()),
+                deleted_branch: Some("work".to_string()),
+            },
             reparented: vec![machine::ReparentJson {
                 workspace: "other",
                 parent: None,
@@ -6016,20 +5931,12 @@ mod tests {
             value,
             json!({
                 "project": "tide",
-                "removed": [
-                    {
-                        "workspace": "child",
-                        "path": "/p/tide/child",
-                        "branch": "child",
-                        "deleted_branch": "child",
-                    },
-                    {
-                        "workspace": "work",
-                        "path": "/p/tide/work",
-                        "branch": null,
-                        "deleted_branch": null,
-                    },
-                ],
+                "removed": {
+                    "workspace": "work",
+                    "path": "/p/tide/work",
+                    "branch": "work",
+                    "deleted_branch": "work",
+                },
                 "reparented": [{"workspace": "other", "parent": null}],
             }),
         );
@@ -9621,15 +9528,7 @@ mod tests {
     fn remove_accepts_a_clean_workspace_with_submodules() {
         let fixture = removal_fixture_with_submodule();
         let lock = fixture.project.lock("test").unwrap();
-        let removals = remove_confirmed_workspaces(
-            &lock,
-            &fixture.project,
-            std::slice::from_ref(&fixture.child),
-            false,
-            false,
-        )
-        .unwrap();
-        assert!(removals.failures.is_empty(), "{:?}", removals.failures);
+        remove_confirmed_workspace(&lock, &fixture.child, false, false).unwrap();
         assert!(!fixture.child.path().exists());
         assert!(
             !fixture
@@ -9652,15 +9551,7 @@ mod tests {
         let changed = fixture.child.path().join("deps/example/untracked.txt");
         std::fs::write(&changed, "keep").unwrap();
         let lock = fixture.project.lock("test").unwrap();
-        let removals = remove_confirmed_workspaces(
-            &lock,
-            &fixture.project,
-            std::slice::from_ref(&fixture.child),
-            false,
-            false,
-        )
-        .unwrap();
-        assert_eq!(removals.failures.len(), 1);
+        assert!(remove_confirmed_workspace(&lock, &fixture.child, false, false).is_err());
         assert!(changed.exists());
         assert!(
             fixture
@@ -9682,15 +9573,7 @@ mod tests {
         )
         .unwrap();
         let lock = fixture.project.lock("test").unwrap();
-        let removals = remove_confirmed_workspaces(
-            &lock,
-            &fixture.project,
-            std::slice::from_ref(&fixture.child),
-            false,
-            true,
-        )
-        .unwrap();
-        assert!(removals.failures.is_empty(), "{:?}", removals.failures);
+        remove_confirmed_workspace(&lock, &fixture.child, false, true).unwrap();
         assert!(!fixture.child.path().exists());
     }
 
@@ -9699,15 +9582,7 @@ mod tests {
         let fixture = removal_fixture();
         std::fs::write(fixture.child.path().join("untracked.txt"), "discard").unwrap();
         let lock = fixture.project.lock("test").unwrap();
-        let removals = remove_confirmed_workspaces(
-            &lock,
-            &fixture.project,
-            std::slice::from_ref(&fixture.child),
-            false,
-            true,
-        )
-        .unwrap();
-        assert!(removals.failures.is_empty(), "{:?}", removals.failures);
+        remove_confirmed_workspace(&lock, &fixture.child, false, true).unwrap();
         assert!(!fixture.child.path().exists());
         assert!(
             !fixture
@@ -9725,15 +9600,7 @@ mod tests {
         let fixture = removal_fixture();
         std::fs::write(fixture.child.path().join("untracked.txt"), "keep").unwrap();
         let lock = fixture.project.lock("test").unwrap();
-        let removals = remove_confirmed_workspaces(
-            &lock,
-            &fixture.project,
-            std::slice::from_ref(&fixture.child),
-            true,
-            false,
-        )
-        .unwrap();
-        assert_eq!(removals.failures.len(), 1);
+        assert!(remove_confirmed_workspace(&lock, &fixture.child, true, false).is_err());
         assert!(fixture.child.path().join("untracked.txt").exists());
         assert!(
             fixture
@@ -9754,15 +9621,7 @@ mod tests {
         git(&fixture.root, &["branch", "-m", &root_branch, "other"]);
         git(&fixture.root, &["branch", "child"]);
         let lock = fixture.project.lock("test").unwrap();
-        let removals = remove_confirmed_workspaces(
-            &lock,
-            &fixture.project,
-            std::slice::from_ref(&fixture.child),
-            true,
-            false,
-        )
-        .unwrap();
-        assert!(removals.failures.is_empty());
+        remove_confirmed_workspace(&lock, &fixture.child, true, false).unwrap();
         assert!(
             fixture
                 .project
@@ -9786,17 +9645,9 @@ mod tests {
             &["worktree", "lock", fixture.child.path().to_str().unwrap()],
         );
         let lock = fixture.project.lock("test").unwrap();
-        let removals = remove_confirmed_workspaces(
-            &lock,
-            &fixture.project,
-            std::slice::from_ref(&fixture.child),
-            false,
-            false,
-        )
-        .unwrap();
+        assert!(remove_confirmed_workspace(&lock, &fixture.child, false, false).is_err());
         drop(lock);
 
-        assert_eq!(removals.failures.len(), 1);
         let metadata = fixture.project.metadata().read().unwrap();
         assert!(metadata.workspaces.contains_key("child"));
         assert!(fixture.child.path().exists());
@@ -9811,20 +9662,12 @@ mod tests {
             &["worktree", "lock", fixture.child.path().to_str().unwrap()],
         );
         let lock = fixture.project.lock("test").unwrap();
-        let removals = remove_confirmed_workspaces(
-            &lock,
-            &fixture.project,
-            std::slice::from_ref(&fixture.child),
-            false,
-            true,
-        )
-        .unwrap();
-        assert!(removals.failures.is_empty(), "{:?}", removals.failures);
+        remove_confirmed_workspace(&lock, &fixture.child, false, true).unwrap();
         assert!(!fixture.child.path().exists());
     }
 
     #[test]
-    fn remove_keeps_failed_targets_and_reports_only_confirmed_removals() {
+    fn removing_a_parent_keeps_its_child_and_runs_both_post_hooks() {
         let fixture = removal_fixture();
         std::fs::create_dir_all(fixture.parent.state_path()).unwrap();
         std::fs::create_dir_all(fixture.child.state_path()).unwrap();
@@ -9848,18 +9691,11 @@ mod tests {
             }),
         );
         let lock = fixture.project.lock("test").unwrap();
-        let removals = remove_confirmed_workspaces(
-            &lock,
-            &fixture.project,
-            &[fixture.child.clone(), fixture.parent.clone()],
-            false,
-            false,
-        )
-        .unwrap();
+        let removal = remove_confirmed_workspace(&lock, &fixture.parent, false, false).unwrap();
         drop(lock);
-        run_post_hooks(&hooks, &removals.pending).unwrap();
+        run_post_hooks(&hooks, &removal.pending).unwrap();
 
-        assert_eq!(removals.failures.len(), 1);
+        assert_eq!(removal.removed.workspace, fixture.parent.name());
         let metadata = fixture.project.metadata().read().unwrap();
         assert!(!metadata.workspaces.contains_key("parent"));
         assert_eq!(
