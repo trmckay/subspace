@@ -23,6 +23,8 @@ pub mod paths;
 pub mod project;
 /// Global project registry (`~/.local/state/subspace/projects.json`).
 pub mod registry;
+/// Standalone workspace removal.
+pub mod removal;
 /// Git revision types.
 pub mod revision;
 /// Scope resolution.
