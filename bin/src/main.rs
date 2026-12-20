@@ -13,7 +13,10 @@ use subspace::{
     client::{ClientSettings, Verbosity},
     error::Error,
     git::GitFileStatus,
-    hook::{Fields, HookRunner, Kind as HookKind, Phase, Stdout as HookStdout, run_post_hooks},
+    hook::{
+        Fields, HookRunner, Kind as HookKind, Phase, Stdout as HookStdout, removal_hooks,
+        run_post_hooks, workspace_fields,
+    },
     metadata::{IntegrationState, ParentEdge, ProjectMeta, SquashMode, WorkspaceMeta},
     paths,
     project::{
@@ -21,6 +24,7 @@ use subspace::{
         validate_project_name,
     },
     registry::{GlobalState, Registry},
+    removal::{RemovalError, RemovalOptions, RemovalOutcome, remove_workspace},
     revision::{Revision, Sha, StartPoint},
     scope::{Context, Scope, TargetScope},
     snapshot,
@@ -3278,19 +3282,6 @@ fn project_fields(project: &Project) -> Fields {
     Fields::new(project.name(), project.path().to_string_lossy()).env(project.identity_env())
 }
 
-/// The hook fields for `workspace`: its project, its path, its name, and the env a hook gets
-/// (PROJECT_NAME, PROJECT_PATH, PROJECT_CONFIG, and WORKSPACE_NAME).
-fn workspace_fields(workspace: &Workspace) -> Fields {
-    let mut env = workspace.project().identity_env();
-    env.push(("WORKSPACE_NAME".to_string(), workspace.name().to_string()));
-    Fields::new(
-        workspace.project().name(),
-        workspace.path().to_string_lossy(),
-    )
-    .workspace(workspace.name())
-    .env(env)
-}
-
 /// Selects an add from a ref or a clone of the current workspace and its fork point.
 enum AddMode<'a> {
     Add {
@@ -3618,113 +3609,6 @@ fn cmd_add(
     Ok(())
 }
 
-/// The hook fields a removal earns, as one `workspace_remove` field set per target and one
-/// `workspace_reparent` field set per child the removal moves.
-///
-/// Both phases run the same fields, so each pass builds them from `meta` as it stands before the
-/// change. A removed workspace carries the parent it had, and a moved child carries its new parent
-/// and the parent it leaves.
-fn removal_fields(
-    project: &Project,
-    targets: &[Workspace],
-    meta: &ProjectMeta,
-    plan: &ReparentPlan,
-) -> (Vec<Fields>, Vec<Fields>) {
-    let removed = targets
-        .iter()
-        .map(|ws| {
-            let mut fields = workspace_fields(ws);
-            if let Some(parent) = ws.parent_workspace(meta) {
-                fields = fields.parent(parent.name());
-            }
-            fields
-        })
-        .collect();
-    let reparented = plan
-        .reparented()
-        .map(|(child, parent)| {
-            let child_ws = Workspace::new(project.clone(), child.to_string());
-            let mut fields = workspace_fields(&child_ws);
-            if let Some(parent) = parent {
-                fields = fields.parent(parent);
-            }
-            if let Some(previous) = child_ws.parent_workspace(meta) {
-                fields = fields.previous(previous.name());
-            }
-            fields
-        })
-        .collect();
-    (removed, reparented)
-}
-
-/// The removed worktree, with its metadata changes and pending post hooks.
-struct ConfirmedRemoval {
-    removed: machine::RemovedWorkspaceJson,
-    reparented: Vec<(String, Option<String>)>,
-    pending: Vec<(HookKind, Fields)>,
-}
-
-/// Removes the target worktree and changes metadata only after Git confirms that removal.
-fn remove_confirmed_workspace(
-    lock: &ProjectLock,
-    ws: &Workspace,
-    delete_branch: bool,
-    force: bool,
-) -> Result<ConfirmedRemoval> {
-    let project = ws.project();
-    let removal_error =
-        |error: Error| anyhow::anyhow!("failed to remove {}: {error:#}", ws.full_name());
-    let wt = ws.worktree().map_err(removal_error)?;
-    let branch = wt.get_branch();
-    wt.remove_worktree(lock, force).map_err(removal_error)?;
-
-    let meta = project.metadata().read()?;
-    let plan = plan_reparents(std::slice::from_ref(ws), &meta)?;
-    let (removed_fields, reparented_fields) =
-        removal_fields(project, std::slice::from_ref(ws), &meta, &plan);
-    project.metadata().update(lock, |meta| {
-        plan.apply(meta);
-        meta.workspaces.remove(ws.name());
-        Ok(())
-    })?;
-
-    let mut deleted_branch = None;
-    if delete_branch && let Some(branch_name) = branch.clone() {
-        match project.delete_branch(lock, &branch_name) {
-            Ok(()) => deleted_branch = Some(branch_name),
-            Err(e) => eprintln!("git branch delete failed: {}", e),
-        }
-    }
-    let ws_state = ws.state_path();
-    if ws_state.exists() {
-        std::fs::remove_dir_all(&ws_state)?;
-    }
-    let removed = machine::RemovedWorkspaceJson {
-        workspace: ws.name().to_string(),
-        path: ws.path().display().to_string(),
-        branch,
-        deleted_branch,
-    };
-    let reparented = plan
-        .reparented()
-        .map(|(child, parent)| (child.to_string(), parent.map(str::to_string)))
-        .collect();
-    let pending = removed_fields
-        .into_iter()
-        .map(|fields| (HookKind::WorkspaceRemove, fields))
-        .chain(
-            reparented_fields
-                .into_iter()
-                .map(|fields| (HookKind::WorkspaceReparent, fields)),
-        )
-        .collect();
-    Ok(ConfirmedRemoval {
-        removed,
-        reparented,
-        pending,
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 fn cmd_remove<R: io::Write, D: io::Write, M: io::Write>(
     state: &GlobalState,
@@ -3737,60 +3621,61 @@ fn cmd_remove<R: io::Write, D: io::Write, M: io::Write>(
     force: bool,
 ) -> Result<()> {
     let target_ws = resolve_workspace(state, cli, target)?;
-    let project = target_ws.project();
     let scope = Scope::Workspace(target_ws.clone());
-
-    if settings.interactive {
-        let name = target_ws.full_name();
-        if report_declined(
-            confirm(settings, &format!("remove {name}? [y/N] "))?,
-            &format!("{name} was not removed"),
-            out,
-        ) {
+    let result = remove_workspace(
+        &target_ws,
+        RemovalOptions {
+            force,
+            delete_branch: !keep_branch,
+            lock_label: &lock_holder(&scope, &cli.command),
+        },
+        hooks,
+        |target| {
+            if !settings.interactive {
+                return Ok(true);
+            }
+            confirm(settings, &format!("remove {}? [y/N] ", target.full_name()))
+        },
+        |warning| out.diagnostic(&format!("git branch delete failed: {}", warning.error)),
+    );
+    let report = match result {
+        Ok(RemovalOutcome::Removed(report)) => report,
+        Ok(RemovalOutcome::Declined) => {
+            report_declined(
+                false,
+                &format!("{} was not removed", target_ws.full_name()),
+                out,
+            );
             return Ok(());
         }
-    }
-
-    // Pre hooks run before the lock. Check their plan again once the lock is held.
-    let planned_fields = || -> Result<_> {
-        let meta = project.metadata().read()?;
-        if meta.default.as_deref() == Some(target_ws.name()) {
-            return Err(Error::IsDefaultWorkspace.into());
+        Err(RemovalError::Confirmation(error)) => return Err(error),
+        Err(RemovalError::Preparation(error)) => return Err(error.into()),
+        Err(RemovalError::Worktree(error)) => {
+            bail!("failed to remove {}: {error:#}", target_ws.full_name());
         }
-        let target = std::slice::from_ref(&target_ws);
-        let plan = plan_reparents(target, &meta)?;
-        Ok(removal_fields(project, target, &meta, &plan))
     };
-    let before = planned_fields()?;
-    for fields in &before.0 {
-        hooks.run(HookKind::WorkspaceRemove, Phase::Pre, fields)?;
-    }
-    for fields in &before.1 {
-        hooks.run(HookKind::WorkspaceReparent, Phase::Pre, fields)?;
-    }
 
-    let lock = project.lock(&lock_holder(&scope, &cli.command))?;
-    if planned_fields()? != before {
-        bail!("workspaces changed since the removal was planned\nrun it again");
+    if let Some(error) = report.completion_error {
+        return Err(error.into());
     }
-    let ConfirmedRemoval {
-        removed,
-        reparented,
-        pending,
-    } = remove_confirmed_workspace(&lock, &target_ws, !keep_branch, force)?;
-    drop(lock);
-    run_post_hooks(hooks, &pending)?;
 
     if out.json() {
-        let reparented = reparented
+        let removed = machine::RemovedWorkspaceJson {
+            workspace: report.removed.workspace,
+            path: report.removed.path.display().to_string(),
+            branch: report.removed.branch,
+            deleted_branch: report.removed.deleted_branch,
+        };
+        let reparented = report
+            .reparented
             .iter()
-            .map(|(workspace, parent)| machine::ReparentJson {
-                workspace,
-                parent: parent.as_deref(),
+            .map(|entry| machine::ReparentJson {
+                workspace: &entry.workspace,
+                parent: entry.parent.as_deref(),
             })
             .collect();
         out.success(&machine::WorkspaceRemovedJson {
-            project: project.name(),
+            project: target_ws.project().name(),
             removed,
             reparented,
         })?;
@@ -4379,28 +4264,21 @@ fn cmd_merge_in_context(
         // and after the merge, rather than before the lock.
         let meta = project.metadata().read()?;
         let plan = plan_reparents(std::slice::from_ref(&source_ws), &meta)?;
-        let (removed_fields, reparented_fields) =
-            removal_fields(project, std::slice::from_ref(&source_ws), &meta, &plan);
-        for fields in &removed_fields {
-            hooks.run(HookKind::WorkspaceRemove, Phase::Pre, fields)?;
-        }
-        for fields in &reparented_fields {
-            hooks.run(HookKind::WorkspaceReparent, Phase::Pre, fields)?;
+        let pending = removal_hooks(&source_ws, &meta, &plan);
+        for (kind, fields) in &pending {
+            hooks.run(*kind, Phase::Pre, fields)?;
         }
         if staged || unstaged || untracked {
             source_wt.discard_working_tree(&lock, staged, unstaged, untracked)?;
         }
-        let (record, pending) = remove_merged_source(
+        removed = Some(remove_merged_source(
             &lock,
             project,
             &source_ws,
             delete_branch,
             plan,
-            removed_fields,
-            reparented_fields,
             out,
-        )?;
-        removed = Some(record);
+        )?);
         pending
     } else {
         Vec::new()
@@ -4430,19 +4308,15 @@ fn cmd_merge_in_context(
     Ok(())
 }
 
-/// Removes the merged source workspace, and returns its machine record with the hooks that the
-/// removal leaves pending.
-#[allow(clippy::too_many_arguments)]
+/// Removes the merged source workspace and returns its machine record.
 fn remove_merged_source<R: io::Write, D: io::Write, M: io::Write>(
     lock: &ProjectLock,
     project: &Project,
     source_ws: &Workspace,
     delete_branch: bool,
     plan: ReparentPlan,
-    removed_fields: Vec<Fields>,
-    reparented_fields: Vec<Fields>,
     out: &mut output::Channel<R, D, M>,
-) -> Result<(machine::MergeRemovedJson, Vec<(HookKind, Fields)>)> {
+) -> Result<machine::MergeRemovedJson> {
     let reparented: Vec<machine::OwnedReparentJson> = plan
         .reparented()
         .map(|(child, parent)| machine::OwnedReparentJson {
@@ -4476,23 +4350,13 @@ fn remove_merged_source<R: io::Write, D: io::Write, M: io::Write>(
             Err(e) => out.diagnostic(&format!("git branch delete failed: {}", e)),
         }
     }
-    let record = machine::MergeRemovedJson {
+    Ok(machine::MergeRemovedJson {
         workspace: source_ws.name().to_string(),
         path,
         branch,
         deleted_branch,
         reparented,
-    };
-    let pending = removed_fields
-        .into_iter()
-        .map(|fields| (HookKind::WorkspaceRemove, fields))
-        .chain(
-            reparented_fields
-                .into_iter()
-                .map(|fields| (HookKind::WorkspaceReparent, fields)),
-        )
-        .collect();
-    Ok((record, pending))
+    })
 }
 
 /// Prompts on stderr and reads a yes or no answer from stdin. Returns `false` when the run is not
@@ -9524,11 +9388,33 @@ mod tests {
         fixture
     }
 
+    fn attempt_removal(
+        target: &Workspace,
+        delete_branch: bool,
+        force: bool,
+    ) -> std::result::Result<(), RemovalError<std::convert::Infallible>> {
+        let RemovalOutcome::Removed(report) = remove_workspace(
+            target,
+            RemovalOptions {
+                force,
+                delete_branch,
+                lock_label: "test",
+            },
+            &HookRunner::new(Default::default(), HookStdout::Diagnostic),
+            |_| Ok::<_, std::convert::Infallible>(true),
+            |warning| panic!("unexpected warning: {warning:?}"),
+        )?
+        else {
+            panic!("removal was declined");
+        };
+        assert!(report.completion_error.is_none(), "{report:?}");
+        Ok(())
+    }
+
     #[test]
     fn remove_accepts_a_clean_workspace_with_submodules() {
         let fixture = removal_fixture_with_submodule();
-        let lock = fixture.project.lock("test").unwrap();
-        remove_confirmed_workspace(&lock, &fixture.child, false, false).unwrap();
+        attempt_removal(&fixture.child, false, false).unwrap();
         assert!(!fixture.child.path().exists());
         assert!(
             !fixture
@@ -9550,8 +9436,8 @@ mod tests {
         );
         let changed = fixture.child.path().join("deps/example/untracked.txt");
         std::fs::write(&changed, "keep").unwrap();
-        let lock = fixture.project.lock("test").unwrap();
-        assert!(remove_confirmed_workspace(&lock, &fixture.child, false, false).is_err());
+        let result = attempt_removal(&fixture.child, false, false);
+        assert!(matches!(result, Err(RemovalError::Worktree(_))));
         assert!(changed.exists());
         assert!(
             fixture
@@ -9572,8 +9458,7 @@ mod tests {
             "discard",
         )
         .unwrap();
-        let lock = fixture.project.lock("test").unwrap();
-        remove_confirmed_workspace(&lock, &fixture.child, false, true).unwrap();
+        attempt_removal(&fixture.child, false, true).unwrap();
         assert!(!fixture.child.path().exists());
     }
 
@@ -9581,8 +9466,7 @@ mod tests {
     fn force_remove_discards_a_dirty_workspace() {
         let fixture = removal_fixture();
         std::fs::write(fixture.child.path().join("untracked.txt"), "discard").unwrap();
-        let lock = fixture.project.lock("test").unwrap();
-        remove_confirmed_workspace(&lock, &fixture.child, false, true).unwrap();
+        attempt_removal(&fixture.child, false, true).unwrap();
         assert!(!fixture.child.path().exists());
         assert!(
             !fixture
@@ -9599,8 +9483,8 @@ mod tests {
     fn remove_keeps_a_dirty_workspace() {
         let fixture = removal_fixture();
         std::fs::write(fixture.child.path().join("untracked.txt"), "keep").unwrap();
-        let lock = fixture.project.lock("test").unwrap();
-        assert!(remove_confirmed_workspace(&lock, &fixture.child, true, false).is_err());
+        let result = attempt_removal(&fixture.child, true, false);
+        assert!(matches!(result, Err(RemovalError::Worktree(_))));
         assert!(fixture.child.path().join("untracked.txt").exists());
         assert!(
             fixture
@@ -9620,8 +9504,7 @@ mod tests {
         git(&fixture.child.path(), &["checkout", "--detach"]);
         git(&fixture.root, &["branch", "-m", &root_branch, "other"]);
         git(&fixture.root, &["branch", "child"]);
-        let lock = fixture.project.lock("test").unwrap();
-        remove_confirmed_workspace(&lock, &fixture.child, true, false).unwrap();
+        attempt_removal(&fixture.child, true, false).unwrap();
         assert!(
             fixture
                 .project
@@ -9644,10 +9527,9 @@ mod tests {
             &fixture.root,
             &["worktree", "lock", fixture.child.path().to_str().unwrap()],
         );
-        let lock = fixture.project.lock("test").unwrap();
-        assert!(remove_confirmed_workspace(&lock, &fixture.child, false, false).is_err());
-        drop(lock);
+        let result = attempt_removal(&fixture.child, false, false);
 
+        assert!(matches!(result, Err(RemovalError::Worktree(_))));
         let metadata = fixture.project.metadata().read().unwrap();
         assert!(metadata.workspaces.contains_key("child"));
         assert!(fixture.child.path().exists());
@@ -9661,8 +9543,7 @@ mod tests {
             &fixture.root,
             &["worktree", "lock", fixture.child.path().to_str().unwrap()],
         );
-        let lock = fixture.project.lock("test").unwrap();
-        remove_confirmed_workspace(&lock, &fixture.child, false, true).unwrap();
+        attempt_removal(&fixture.child, false, true).unwrap();
         assert!(!fixture.child.path().exists());
     }
 
@@ -9679,6 +9560,7 @@ mod tests {
         );
         let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let recorded = log.clone();
+        let project = fixture.project.clone();
         let hooks: subspace::hook::Hooks = serde_json::from_str(
             r#"{"workspace_remove_pre":"pre-remove {workspace}","workspace_remove_post":"post-remove {workspace}","workspace_reparent_post":"post-reparent {workspace}"}"#,
         )
@@ -9686,16 +9568,41 @@ mod tests {
         let hooks = HookRunner::with_exec(
             hooks,
             Box::new(move |command, _env| {
+                let _lock = project
+                    .lock("hook")
+                    .expect("hooks run without the removal lock");
                 recorded.borrow_mut().push(command.to_string());
-                Ok(())
+                if command == "post-remove parent" {
+                    Err("failed test hook".to_string())
+                } else {
+                    Ok(())
+                }
             }),
         );
-        let lock = fixture.project.lock("test").unwrap();
-        let removal = remove_confirmed_workspace(&lock, &fixture.parent, false, false).unwrap();
-        drop(lock);
-        run_post_hooks(&hooks, &removal.pending).unwrap();
+        let RemovalOutcome::Removed(removal) = remove_workspace(
+            &fixture.parent,
+            RemovalOptions {
+                force: false,
+                delete_branch: false,
+                lock_label: "test",
+            },
+            &hooks,
+            |target| {
+                assert_eq!(target.name(), fixture.parent.name());
+                assert!(log.borrow().is_empty());
+                let _lock = fixture.project.lock("confirm").unwrap();
+                Ok::<_, std::convert::Infallible>(true)
+            },
+            |warning| panic!("unexpected warning: {warning:?}"),
+        )
+        .unwrap() else {
+            panic!("removal was declined");
+        };
 
         assert_eq!(removal.removed.workspace, fixture.parent.name());
+        assert!(
+            matches!(removal.completion_error, Some(Error::HooksFailed { events }) if events.len() == 1)
+        );
         let metadata = fixture.project.metadata().read().unwrap();
         assert!(!metadata.workspaces.contains_key("parent"));
         assert_eq!(
@@ -9706,21 +9613,246 @@ mod tests {
         assert!(!fixture.parent.state_path().exists());
         assert!(fixture.child.path().exists());
         assert!(fixture.child.state_path().join("data.json").exists());
-        assert!(
-            log.borrow()
-                .iter()
-                .any(|entry| entry == "post-remove parent")
+        assert_eq!(
+            *log.borrow(),
+            [
+                format!("pre-remove {}", fixture.parent.name()),
+                format!("post-remove {}", fixture.parent.name()),
+                format!("post-reparent {}", fixture.child.name()),
+            ],
         );
-        assert!(
-            log.borrow()
-                .iter()
-                .any(|entry| entry == "post-reparent child")
+        assert_eq!(removal.reparented.len(), 1);
+        assert_eq!(removal.reparented[0].workspace, fixture.child.name());
+        assert_eq!(
+            removal.reparented[0].parent.as_deref(),
+            fixture.root.file_name().and_then(|name| name.to_str()),
         );
-        assert!(
-            !log.borrow()
-                .iter()
-                .any(|entry| entry == "post-remove child")
+    }
+
+    #[test]
+    fn removal_confirms_before_default_validation_or_hooks() {
+        let fixture = removal_fixture();
+        let lock = fixture.project.lock("default setup").unwrap();
+        fixture
+            .project
+            .metadata()
+            .update(&lock, |meta| {
+                meta.default = Some(fixture.child.name().to_string());
+                Ok(())
+            })
+            .unwrap();
+        drop(lock);
+        let hooks = HookRunner::with_exec(
+            serde_json::from_str(r#"{"workspace_remove_pre":"unexpected"}"#).unwrap(),
+            Box::new(|_, _| panic!("default workspace reached pre hook")),
         );
+        let options = RemovalOptions {
+            force: true,
+            delete_branch: true,
+            lock_label: "remove default",
+        };
+        for accepted in [false, true] {
+            let result = remove_workspace(
+                &fixture.child,
+                options,
+                &hooks,
+                |target| {
+                    assert_eq!(target.name(), fixture.child.name());
+                    let _lock = fixture.project.lock("confirm default").unwrap();
+                    Ok::<_, std::convert::Infallible>(accepted)
+                },
+                |warning| panic!("unexpected warning: {warning:?}"),
+            );
+            if accepted {
+                assert!(matches!(
+                    result,
+                    Err(RemovalError::Preparation(Error::IsDefaultWorkspace))
+                ));
+            } else {
+                assert!(matches!(result, Ok(RemovalOutcome::Declined)));
+            }
+            assert!(fixture.child.path().exists());
+        }
+    }
+
+    #[test]
+    fn removal_rechecks_reparent_hook_fields() {
+        let fixture = removal_fixture();
+        let child = fixture.child.clone();
+        let hooks = HookRunner::with_exec(
+            serde_json::from_str(r#"{"workspace_remove_pre":"pre"}"#).unwrap(),
+            Box::new(move |_, _| {
+                let lock = child.project().lock("pre hook").unwrap();
+                child
+                    .project()
+                    .metadata()
+                    .update(&lock, |meta| {
+                        meta.workspaces.get_mut(child.name()).unwrap().parent = None;
+                        Ok(())
+                    })
+                    .unwrap();
+                Ok(())
+            }),
+        );
+        let result = remove_workspace(
+            &fixture.parent,
+            RemovalOptions {
+                force: false,
+                delete_branch: false,
+                lock_label: "remove",
+            },
+            &hooks,
+            |_| Ok::<_, std::convert::Infallible>(true),
+            |warning| panic!("unexpected warning: {warning:?}"),
+        );
+        assert!(matches!(
+            result,
+            Err(RemovalError::Preparation(Error::RemovalPlanChanged))
+        ));
+        assert!(fixture.parent.path().exists());
+        assert!(fixture.child.path().exists());
+    }
+
+    #[test]
+    fn removal_reports_branch_warnings_without_failing_the_removal() {
+        let fixture = removal_fixture();
+        git(
+            &fixture.child.path(),
+            &["commit", "-q", "--allow-empty", "-m", "unmerged"],
+        );
+        let mut warnings = Vec::new();
+        let label = "warning test";
+        let RemovalOutcome::Removed(report) = remove_workspace(
+            &fixture.child,
+            RemovalOptions {
+                force: false,
+                delete_branch: true,
+                lock_label: label,
+            },
+            &HookRunner::new(Default::default(), HookStdout::Diagnostic),
+            |_| Ok::<_, std::convert::Infallible>(true),
+            |warning| {
+                assert_eq!(
+                    std::fs::read_to_string(fixture.project.lock_path()).unwrap(),
+                    label
+                );
+                warnings.push(warning);
+            },
+        )
+        .unwrap() else {
+            panic!("removal was declined")
+        };
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].workspace.name(), fixture.child.name());
+        assert!(report.completion_error.is_none());
+        assert_eq!(
+            report.removed.branch.as_deref(),
+            Some(warnings[0].branch.as_str())
+        );
+        assert!(report.removed.deleted_branch.is_none());
+        assert!(
+            fixture
+                .project
+                .anchor_worktree()
+                .unwrap()
+                .has_branch(&warnings[0].branch)
+        );
+        assert!(!fixture.child.path().exists());
+    }
+
+    #[test]
+    fn removal_reports_the_removed_worktree_when_cleanup_fails() {
+        let fixture = removal_fixture();
+        let state = fixture.child.state_path();
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, "not a state directory").unwrap();
+        let hooks = HookRunner::with_exec(
+            serde_json::from_str(r#"{"workspace_remove_post":"unexpected"}"#).unwrap(),
+            Box::new(|_, _| panic!("cleanup failure reached post hook")),
+        );
+        let RemovalOutcome::Removed(report) = remove_workspace(
+            &fixture.child,
+            RemovalOptions {
+                force: false,
+                delete_branch: false,
+                lock_label: "cleanup test",
+            },
+            &hooks,
+            |_| Ok::<_, std::convert::Infallible>(true),
+            |warning| panic!("unexpected warning: {warning:?}"),
+        )
+        .unwrap() else {
+            panic!("removal was declined")
+        };
+        assert!(matches!(report.completion_error, Some(Error::Io(_))));
+        assert_eq!(report.removed.workspace, fixture.child.name());
+        assert!(!fixture.child.path().exists());
+        assert!(fixture.parent.path().exists());
+    }
+
+    #[test]
+    fn removal_hooks_can_use_the_project_directory_from_a_removed_cwd() {
+        const FIXTURE_DIR: &str = "SUBSPACE_REMOVAL_TEST_FIXTURE_DIR";
+        if let Some(dir) = std::env::var_os(FIXTURE_DIR) {
+            let dir = PathBuf::from(dir);
+            let project = Project::with_dirs(
+                "remove-test".to_string(),
+                dir.join("project"),
+                dir.join("config"),
+                dir.join("state"),
+            );
+            let child = Workspace::get(&project, "child").unwrap();
+            assert_eq!(
+                std::env::current_dir().unwrap().canonicalize().unwrap(),
+                child.path().canonicalize().unwrap()
+            );
+            let hooks = HookRunner::in_directory(
+                serde_json::from_str(
+                    r#"{
+                    "workspace_remove_pre": "test -d {path} && touch pre-marker",
+                    "workspace_remove_post": "test ! -e {path} && touch post-marker"
+                }"#,
+                )
+                .unwrap(),
+                HookStdout::Diagnostic,
+                project.path().to_path_buf(),
+            );
+            let RemovalOutcome::Removed(report) = remove_workspace(
+                &child,
+                RemovalOptions {
+                    force: false,
+                    delete_branch: true,
+                    lock_label: "cwd test",
+                },
+                &hooks,
+                |_| Ok::<_, std::convert::Infallible>(true),
+                |warning| panic!("unexpected warning: {warning:?}"),
+            )
+            .unwrap() else {
+                panic!("removal was declined")
+            };
+            assert!(report.completion_error.is_none(), "{report:?}");
+            assert_eq!(report.removed.deleted_branch.as_deref(), Some(child.name()));
+            return;
+        }
+
+        let fixture = removal_fixture();
+        let test_name = std::thread::current().name().unwrap().to_string();
+        let output = process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test_name, "--nocapture"])
+            .env(FIXTURE_DIR, fixture._dir.path())
+            .current_dir(fixture.child.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!fixture.child.path().exists());
+        assert!(fixture.project.path().join("pre-marker").exists());
+        assert!(fixture.project.path().join("post-marker").exists());
     }
 
     #[test]
@@ -9739,12 +9871,6 @@ mod tests {
         let lock = fixture.project.lock("test").unwrap();
         let meta = fixture.project.metadata().read().unwrap();
         let plan = plan_reparents(std::slice::from_ref(&fixture.parent), &meta).unwrap();
-        let (removed_fields, reparented_fields) = removal_fields(
-            &fixture.project,
-            std::slice::from_ref(&fixture.parent),
-            &meta,
-            &plan,
-        );
         let mut out = test_channel();
 
         assert!(
@@ -9754,9 +9880,7 @@ mod tests {
                 &fixture.parent,
                 false,
                 plan,
-                removed_fields,
-                reparented_fields,
-                &mut out,
+                &mut out
             )
             .is_err()
         );
@@ -9779,22 +9903,14 @@ mod tests {
         let lock = fixture.project.lock("test").unwrap();
         let meta = fixture.project.metadata().read().unwrap();
         let plan = plan_reparents(std::slice::from_ref(&fixture.parent), &meta).unwrap();
-        let (removed_fields, reparented_fields) = removal_fields(
-            &fixture.project,
-            std::slice::from_ref(&fixture.parent),
-            &meta,
-            &plan,
-        );
         let mut out = test_channel();
 
-        let (record, _) = remove_merged_source(
+        let record = remove_merged_source(
             &lock,
             &fixture.project,
             &fixture.parent,
             false,
             plan,
-            removed_fields,
-            reparented_fields,
             &mut out,
         )
         .unwrap();

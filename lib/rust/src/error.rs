@@ -106,6 +106,10 @@ pub enum Error {
     #[error("cannot remove the default workspace")]
     IsDefaultWorkspace,
 
+    /// The removal hook fields changed before the project lock was acquired.
+    #[error("workspaces changed since the removal was planned\nrun it again")]
+    RemovalPlanChanged,
+
     /// A target resolved to a different project than expected.
     #[error("target must be within project '{expected}', got '{actual}'")]
     CrossProjectTarget {

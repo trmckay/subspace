@@ -8,14 +8,22 @@
 //! it. A `_pre` command that fails aborts the command before anything changes. A `_post` command
 //! that fails fails the command after the change lands.
 
-use std::{collections::BTreeMap, process::Command};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use serde::{
     Deserialize,
     de::{self, Deserializer, Visitor},
 };
 
-use crate::error::Error;
+use crate::{
+    error::Error,
+    metadata::ProjectMeta,
+    workspace::{ReparentPlan, Workspace},
+};
 
 /// A mutation subspace reports to a configured hook command.
 ///
@@ -338,7 +346,16 @@ impl HookRunner {
     pub fn new(hooks: Hooks, stdout: Stdout) -> HookRunner {
         HookRunner::with_exec(
             hooks,
-            Box::new(move |command, env| shell_exec(command, env, stdout)),
+            Box::new(move |command, env| shell_exec(command, env, stdout, None)),
+        )
+    }
+
+    /// Like [`Self::new`], but starts each hook subprocess in `cwd` without changing the caller's
+    /// working directory. Use a directory that will still exist after the mutation.
+    pub fn in_directory(hooks: Hooks, stdout: Stdout, cwd: PathBuf) -> HookRunner {
+        HookRunner::with_exec(
+            hooks,
+            Box::new(move |command, env| shell_exec(command, env, stdout, Some(&cwd))),
         )
     }
 
@@ -360,6 +377,47 @@ impl HookRunner {
         let command = expand_placeholders(template, fields).map_err(|e| failed(e.to_string()))?;
         (self.exec)(&command, &fields.env).map_err(failed)
     }
+}
+
+/// The hook fields for `workspace`: its project, its path, its name, and the env a hook gets
+/// (PROJECT_NAME, PROJECT_PATH, PROJECT_CONFIG, and WORKSPACE_NAME).
+pub fn workspace_fields(workspace: &Workspace) -> Fields {
+    let mut env = workspace.project().identity_env();
+    env.push(("WORKSPACE_NAME".to_string(), workspace.name().to_string()));
+    Fields::new(
+        workspace.project().name(),
+        workspace.path().to_string_lossy(),
+    )
+    .workspace(workspace.name())
+    .env(env)
+}
+
+/// Builds the remove hook and a reparent hook for each child the removal moves.
+///
+/// Both phases use fields from before the change. The removed workspace carries its old parent.
+/// A moved child carries its new parent and the parent it leaves.
+pub fn removal_hooks(
+    target: &Workspace,
+    meta: &ProjectMeta,
+    plan: &ReparentPlan,
+) -> Vec<(Kind, Fields)> {
+    let mut removed = workspace_fields(target);
+    if let Some(parent) = target.parent_workspace(meta) {
+        removed = removed.parent(parent.name());
+    }
+    let mut pending = vec![(Kind::WorkspaceRemove, removed)];
+    pending.extend(plan.reparented().map(|(child, parent)| {
+        let child_ws = Workspace::new(target.project().clone(), child.to_string());
+        let mut fields = workspace_fields(&child_ws);
+        if let Some(parent) = parent {
+            fields = fields.parent(parent);
+        }
+        if let Some(previous) = child_ws.parent_workspace(meta) {
+            fields = fields.previous(previous.name());
+        }
+        (Kind::WorkspaceReparent, fields)
+    }));
+    pending
 }
 
 /// Runs every `_post` hook in `pending` against `hooks`, even after one fails.
@@ -387,12 +445,20 @@ pub fn run_post_hooks(hooks: &HookRunner, pending: &[(Kind, Fields)]) -> Result<
 /// command, so every descendant writes there too. The redirect is a shell line rather than a file
 /// descriptor call, so it holds on every platform that has `sh`. The error message names the
 /// command the user configured, not the redirected script.
-fn shell_exec(command: &str, env: &[(String, String)], stdout: Stdout) -> Result<(), String> {
-    match Command::new("sh")
+fn shell_exec(
+    command: &str,
+    env: &[(String, String)],
+    stdout: Stdout,
+    cwd: Option<&Path>,
+) -> Result<(), String> {
+    let mut shell = Command::new("sh");
+    shell
         .args(["-c", &shell_script(command, stdout)])
-        .envs(env.iter().cloned())
-        .status()
-    {
+        .envs(env.iter().cloned());
+    if let Some(cwd) = cwd {
+        shell.current_dir(cwd);
+    }
+    match shell.status() {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => Err(format!("{command}: exit {}", status.code().unwrap_or(-1))),
         Err(error) => Err(format!("{command}: {error}")),
@@ -859,22 +925,22 @@ mod tests {
     #[test]
     fn shell_exec_reports_the_status_of_a_command_in_both_modes() {
         for stdout in [Stdout::Inherit, Stdout::Diagnostic] {
-            shell_exec("true", &[], stdout).unwrap();
-            let err = shell_exec("exit 3", &[], stdout).unwrap_err();
+            shell_exec("true", &[], stdout, None).unwrap();
+            let err = shell_exec("exit 3", &[], stdout, None).unwrap_err();
             assert_eq!(err, "exit 3: exit 3");
         }
     }
 
     #[test]
     fn shell_exec_runs_a_command_that_writes_to_stdout_in_json_mode() {
-        shell_exec("echo hi", &[], Stdout::Diagnostic).unwrap();
+        shell_exec("echo hi", &[], Stdout::Diagnostic, None).unwrap();
     }
 
     #[test]
     fn shell_exec_passes_the_environment_in_both_modes() {
         for stdout in [Stdout::Inherit, Stdout::Diagnostic] {
             let env = vec![("HOOK_TEST".to_string(), "1".to_string())];
-            shell_exec("test \"$HOOK_TEST\" = 1", &env, stdout).unwrap();
+            shell_exec("test \"$HOOK_TEST\" = 1", &env, stdout, None).unwrap();
         }
     }
 }
