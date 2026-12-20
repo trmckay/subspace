@@ -20,7 +20,7 @@
     "@earendil-works/pi-tui": "1.10.0",
     "@types/node": "^26.6.12",
     "prettier": "^3.10.3",
-    "typebox": "^1.4.9",
+    "typebox": "^1.4.10",
     "typescript": "^7.0.2"
   }
 }
