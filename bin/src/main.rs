@@ -3693,65 +3693,19 @@ fn cmd_rename(
     new_name: &str,
 ) -> Result<()> {
     let ws = resolve_workspace(state, cli, target)?;
-    let project = ws.project().clone();
-    let scope = Scope::Workspace(ws.clone());
-
-    validate_name(new_name)?;
-
-    let new_ws = Workspace::new(project.clone(), new_name.to_string());
-    // This check runs twice: once for a fast failure before the prompt, and again under the lock,
-    // because the prompt runs with no lock.
-    let ensure_target_free = || -> Result<()> {
-        if new_ws.path().exists() {
-            bail!("workspace already exists: {}", new_name);
-        }
-        if new_ws.state_path().exists() {
-            bail!(
-                "workspace state directory already exists: {}",
-                new_ws.state_path().display()
-            );
-        }
-        Ok(())
-    };
-    ensure_target_free()?;
-
-    // Both phases run the same fields, built from the tree as it stands before the change.
-    let fields = workspace_fields(&new_ws)
-        .previous(ws.name())
-        .previous_path(ws.path().to_string_lossy());
-    hooks.run(HookKind::WorkspaceRename, Phase::Pre, &fields)?;
-
-    let lock = project.lock(&lock_holder(&scope, &cli.command))?;
-    ensure_target_free()?;
-    let previous_path = ws.path().display().to_string();
-    std::fs::rename(ws.path(), new_ws.path())?;
-
-    let new_wt = new_ws.worktree()?;
-    new_wt.repair(&lock)?;
-
-    project.metadata().update(&lock, |meta| {
-        meta.rename_workspace(ws.name(), new_name);
-        Ok(())
+    let holder = lock_holder(&Scope::Workspace(ws.clone()), &cli.command);
+    let renamed = ws.rename(new_name, hooks, &holder, |workspace| {
+        out.note(&format!("renamed to {}", workspace.full_name()));
     })?;
-
-    let old_state = ws.state_path();
-    if old_state.exists() {
-        std::fs::rename(&old_state, new_ws.state_path())?;
-    }
-
-    out.note(&format!("renamed to {}/{}", project.name(), new_name));
-
-    drop(lock);
-
-    hooks.run(HookKind::WorkspaceRename, Phase::Post, &fields)?;
+    renamed.post_hook?;
 
     if out.json() {
         out.success(&machine::WorkspaceRenameJson {
-            project: project.name(),
-            workspace: new_name,
+            project: ws.project().name(),
+            workspace: renamed.workspace.name(),
             previous: ws.name(),
-            path: new_ws.path().display().to_string(),
-            previous_path,
+            path: renamed.workspace.path().display().to_string(),
+            previous_path: ws.path().display().to_string(),
         })?;
     }
 

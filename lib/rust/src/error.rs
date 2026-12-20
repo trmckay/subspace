@@ -28,6 +28,10 @@ pub enum Error {
     #[error("workspace already exists: {0}")]
     WorkspaceExists(String),
 
+    /// The destination workspace already has a state directory.
+    #[error("workspace state directory already exists: {}", .0.display())]
+    WorkspaceStateExists(PathBuf),
+
     /// The path is not a git worktree.
     #[error("not a git worktree: {0}")]
     NotAWorktree(String),
