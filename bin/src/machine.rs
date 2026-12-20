@@ -132,9 +132,8 @@ pub struct WorkspaceCreatedJson<'a> {
     pub reparented: Vec<ReparentJson<'a>>,
 }
 
-/// One workspace that `remove` deleted. The branch is the checked-out branch alone, and is null
-/// for a detached worktree. The deleted_branch is the branch the command deleted, which can differ
-/// from branch for a detached worktree, or null if the command deleted no branch.
+/// The workspace that `remove` deleted. The branch is null for a detached worktree. The
+/// deleted_branch is null if the command deleted no branch.
 #[derive(Serialize)]
 pub struct RemovedWorkspaceJson {
     pub workspace: String,
@@ -143,13 +142,11 @@ pub struct RemovedWorkspaceJson {
     pub deleted_branch: Option<String>,
 }
 
-/// The machine result of `remove`. The removed list holds one entry per deleted workspace, in
-/// removal order. The reparented list holds each child that the removal moved onto a live ancestor.
-/// The killed list names every session that the command killed.
+/// The machine result of `remove`. The reparented list holds each child whose parent changed.
 #[derive(Serialize)]
 pub struct WorkspaceRemovedJson<'a> {
     pub project: &'a str,
-    pub removed: Vec<RemovedWorkspaceJson>,
+    pub removed: RemovedWorkspaceJson,
     pub reparented: Vec<ReparentJson<'a>>,
 }
 

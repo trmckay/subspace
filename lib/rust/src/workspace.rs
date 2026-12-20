@@ -1236,24 +1236,6 @@ impl WorkspaceTree {
         self.parent_of.get(&i).map(|&pi| self.workspaces[pi].name())
     }
 
-    /// The subtree under `workspace`, in post-order, with each child before its parent.
-    pub fn post_order(&self, workspace: &Workspace) -> Vec<Workspace> {
-        let mut result = Vec::new();
-        if let Some(&i) = self.index.get(workspace.name()) {
-            self.post_order_at(i, &mut result);
-        }
-        result
-    }
-
-    fn post_order_at(&self, i: usize, result: &mut Vec<Workspace>) {
-        if let Some(children) = self.children_of.get(&i) {
-            for &ci in children {
-                self.post_order_at(ci, result);
-            }
-        }
-        result.push(self.workspaces[i].clone());
-    }
-
     /// The subtree under `workspace`, in pre-order, with each parent before its children.
     pub fn pre_order(&self, workspace: &Workspace) -> Vec<Workspace> {
         let mut result = Vec::new();

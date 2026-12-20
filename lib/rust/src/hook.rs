@@ -364,9 +364,8 @@ impl HookRunner {
 
 /// Runs every `_post` hook in `pending` against `hooks`, even after one fails.
 ///
-/// A `_post` hook runs after its change has already landed, so a mutation with more than one
-/// target, such as a recursive `remove`, must not let an earlier failure stop a later target's
-/// hook from running. This runs each pair in order, collects every failure, and returns one
+/// A `_post` hook runs after its change has already landed, so a failed hook must not stop hooks
+/// for other changes. This runs each pair in order, collects every failure, and returns one
 /// [`Error::HooksFailed`] naming them all, rather than [`Error::HookFailed`] for only the first.
 pub fn run_post_hooks(hooks: &HookRunner, pending: &[(Kind, Fields)]) -> Result<(), Error> {
     let failures: Vec<String> = pending

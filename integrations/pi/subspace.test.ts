@@ -272,6 +272,15 @@ test("summarizes workspace status and shows the JSON when expanded", async () =>
 	assert.deepEqual(JSON.parse(displayResult(inspect, result, true)), envelope(result));
 });
 
+test("names the removed workspace in the compact result", async () => {
+	const { tool } = harness(async (call) =>
+		success(call, { project: "demo", removed: { workspace: "work" }, reparented: [] }),
+	);
+	const remove = tool("subspace_remove");
+	const result = await run(remove, { target: "work" });
+	assert.match(displayResult(remove, result), /work removed/);
+});
+
 test("shows Git stdout on expansion without changing the JSON sent to the model", async () => {
 	const patch = "diff --git a/file b/file\n@@ -1 +1 @@\n\x1b[31m-old\x1b[0m\n+new\n";
 	const { tool } = harness(async (call) => ({

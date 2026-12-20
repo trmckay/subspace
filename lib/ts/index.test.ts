@@ -96,6 +96,7 @@ test("rejects invalid field relationships before execution", async () => {
 		{ action: "add", name: "x", parentOf: "topic", ref: "main" },
 		{ action: "branch", name: "x", branch: "x", detach: true },
 		{ action: "merge", mergeSource: "x", deleteBranch: true },
+		{ action: "remove", target: "x", recursive: true },
 	] as const;
 	for (const call of invalid) {
 		let count = 0;
@@ -355,22 +356,24 @@ test("runs the binding against the real CLI for reads, errors, and cancellation"
 			{ ...options, cwd: join(root, "worktrees/child") },
 		);
 		assert.equal(grandchild.error, undefined, JSON.stringify(grandchild.error));
+		const preview = await exec(binary, ["--json", "--preview", "-P", "renamed", "remove", "child"], { cwd: dir });
+		assert.equal(preview.code, 0, preview.stderr);
+		const { plan } = JSON.parse(preview.stdout);
+		assert.equal(plan.effects.target.name, "child");
+		assert.deepEqual(plan.effects.reparented, [{ workspace: "grandchild", parent: "main" }]);
 		const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 		await writeFile(
 			hookConfig,
 			JSON.stringify({
-				hooks: { workspace_remove_pre: `${quote(binary)} --json -P renamed default --set grandchild` },
+				hooks: { workspace_remove_pre: `${quote(binary)} --json -P renamed default --set child` },
 			}),
 		);
-		const changedPlan = await runAction(
-			{ action: "remove", project: "renamed", target: "child", recursive: true },
-			options,
-		);
+		const changedPlan = await runAction({ action: "remove", project: "renamed", target: "child" }, options);
 		assert.ok(changedPlan.error);
 		assert.deepEqual((await runAction({ action: "default", project: "renamed" }, options)).result, {
 			project: "renamed",
 			setting: "default",
-			value: "grandchild",
+			value: "child",
 		});
 		assert.deepEqual((await runAction({ action: "list", project: "renamed" }, options)).result, [
 			{ name: "child", parent: "main" },
@@ -380,10 +383,7 @@ test("runs the binding against the real CLI for reads, errors, and cancellation"
 		const reset = await runAction({ action: "default", project: "renamed", set: "main" }, options);
 		assert.equal(reset.error, undefined, JSON.stringify(reset.error));
 		await writeFile(hookConfig, JSON.stringify({ hooks: { workspace_remove_pre: "false" } }));
-		const stopped = await runAction(
-			{ action: "remove", project: "renamed", target: "child", recursive: true },
-			options,
-		);
+		const stopped = await runAction({ action: "remove", project: "renamed", target: "child" }, options);
 		assert.ok(stopped.error);
 		assert.ok(await readFile(join(root, "worktrees/child/.git"), "utf8"));
 		assert.ok(await readFile(join(root, "worktrees/grandchild/.git"), "utf8"));
@@ -393,13 +393,27 @@ test("runs the binding against the real CLI for reads, errors, and cancellation"
 			{ name: "main", parent: null },
 		]);
 		await writeFile(hookConfig, JSON.stringify({ hooks: { workspace_remove_post: "false" } }));
-		const removed = await runAction(
-			{ action: "remove", project: "renamed", target: "child", recursive: true },
-			options,
-		);
+		const removed = await runAction({ action: "remove", project: "renamed", target: "child" }, options);
 		assert.ok(removed.error);
+		assert.ok(await readFile(join(root, "worktrees/grandchild/.git"), "utf8"));
 		const remaining = await runAction({ action: "list", project: "renamed" }, options);
-		assert.deepEqual(remaining.result, [{ name: "main", parent: null }]);
+		assert.deepEqual(remaining.result, [
+			{ name: "grandchild", parent: "main" },
+			{ name: "main", parent: null },
+		]);
+		await writeFile(hookConfig, "{}");
+		const last = await runAction({ action: "remove", project: "renamed", target: "grandchild" }, options);
+		assert.equal(last.error, undefined, JSON.stringify(last.error));
+		assert.deepEqual(last.result, {
+			project: "renamed",
+			removed: {
+				workspace: "grandchild",
+				path: join(root, "worktrees/grandchild"),
+				branch: "grandchild",
+				deleted_branch: "grandchild",
+			},
+			reparented: [],
+		});
 
 		const controller = new AbortController();
 		controller.abort();

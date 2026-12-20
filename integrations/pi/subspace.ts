@@ -175,7 +175,7 @@ function resultSummary(action: ActionName, value: unknown): string {
 		case "projectMove":
 			return `${stringField(data, "project") ?? "Project"} updated`;
 		case "remove":
-			return count(arrayLength(data, "removed"), "removed workspace");
+			return `${stringField(record(data.removed) ?? {}, "workspace") ?? "Workspace"} removed`;
 		case "rename":
 			return `${stringField(data, "previous") ?? "Workspace"} -> ${stringField(data, "workspace") ?? "workspace"}`;
 		case "repair":
@@ -361,11 +361,10 @@ const TOOLS: Record<ActionName, Spec> = {
 		fields: NEW_WORKSPACE_FIELDS,
 	},
 	remove: {
-		description: "Remove a Subspace workspace.",
+		description: "Remove one Subspace workspace and reparent its children.",
 		fields: {
 			target: Type.String({ description: "Workspace name or @sigil." }),
 			keepBranch: Type.Optional(Type.Boolean({ description: "Keep the git branch." })),
-			recursive: Type.Optional(Type.Boolean({ description: "Remove the workspace and its descendants." })),
 			force: Type.Optional(Type.Boolean({ description: "Remove a dirty or locked worktree." })),
 		},
 	},
