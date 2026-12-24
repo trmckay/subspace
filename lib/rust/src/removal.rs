@@ -1,9 +1,10 @@
-use std::path::PathBuf;
+use serde::Serialize;
 
 use crate::{
     error::Error,
-    hook::{HookRunner, Phase, removal_hooks, run_post_hooks},
+    hook::{HookReports, HookRunner, removal_hooks},
     metadata::ProjectMeta,
+    operation::{Failure, OperationError, results::ParentChange},
     workspace::{Workspace, plan_reparents},
 };
 
@@ -30,60 +31,54 @@ pub struct BranchDeletionWarning {
 }
 
 /// A worktree that Git removed, even if its later cleanup failed.
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct RemovedWorkspace {
     /// The workspace name.
     pub workspace: String,
     /// The former worktree path.
-    pub path: PathBuf,
+    pub path: String,
     /// The checked-out branch, or `None` for a detached worktree.
     pub branch: Option<String>,
     /// The branch actually deleted, if any.
     pub deleted_branch: Option<String>,
 }
 
-/// A change to a surviving workspace's parent.
-#[derive(Debug)]
-pub struct ReparentedWorkspace {
-    /// The workspace that moved.
-    pub workspace: String,
-    /// Its new parent, or `None` if it became a root.
-    pub parent: Option<String>,
-}
-
-/// Changes and failures after Git removed the worktree.
-#[derive(Debug)]
-pub struct RemovalReport {
-    /// The worktree that Git removed.
-    pub removed: RemovedWorkspace,
+/// The changes and hooks of a workspace removal.
+#[derive(Debug, Serialize)]
+pub struct RemovalResult {
+    /// The project name.
+    pub project: String,
+    /// The worktree that Git removed, if it did.
+    pub removed: Option<RemovedWorkspace>,
     /// The parent changes written to project metadata.
-    pub reparented: Vec<ReparentedWorkspace>,
-    /// The cleanup or post-hook error, if any. A cleanup error skips the post hooks. Neither
-    /// error undoes changes that already landed.
-    pub completion_error: Option<Error>,
+    pub reparented: Vec<ParentChange>,
+    /// The workspace and its edges were removed or updated in project metadata.
+    pub metadata_updated: bool,
+    /// An existing workspace state directory was deleted.
+    pub state_removed: bool,
+    /// The pre- and post-hooks the removal attempted.
+    #[serde(flatten)]
+    pub hooks: HookReports,
 }
 
-/// The result of confirmation or of a removal that reached Git and removed the worktree.
+/// The result of confirmation or of a completed removal.
 #[derive(Debug)]
 pub enum RemovalOutcome {
     /// The caller declined. The operation did not run hooks or take a lock.
     Declined,
-    /// Git removed the worktree. Inspect the report to see whether later steps failed.
-    Removed(RemovalReport),
+    /// Git removed the worktree and all required steps succeeded.
+    Removed(RemovalResult),
 }
 
-/// A failure before Git removed the worktree.
+/// A confirmation or removal failure.
 #[derive(Debug, thiserror::Error)]
 pub enum RemovalError<E> {
     /// The caller could not complete confirmation.
     #[error("{0}")]
     Confirmation(E),
-    /// Planning, validation, a pre hook, or the project lock failed.
+    /// The operation failed. The error carries any changes that landed and hooks that ran.
     #[error(transparent)]
-    Preparation(#[from] Error),
-    /// Git did not remove the worktree. The operation did not change project metadata or state.
-    #[error("{0}")]
-    Worktree(#[source] Error),
+    Operation(#[from] OperationError<RemovalResult>),
 }
 
 /// Removes one resolved workspace, keeping its descendants and reparenting its direct children.
@@ -112,66 +107,87 @@ pub fn remove_workspace<E>(
         let pending = removal_hooks(target, meta, &plan);
         Ok((plan, pending))
     };
-    let (_, before) = plan_removal(&project.metadata().read()?)?;
-    for (kind, fields) in &before {
-        hooks.run(*kind, Phase::Pre, fields)?;
-    }
+    let mut report = RemovalResult {
+        project: project.name().to_string(),
+        removed: None,
+        reparented: Vec::new(),
+        metadata_updated: false,
+        state_removed: false,
+        hooks: HookReports::default(),
+    };
+    let run = || {
+        let (_, before) = plan_removal(&project.metadata().read()?)?;
+        report
+            .hooks
+            .run_pre(hooks, &before)
+            .map_err(Failure::PreHook)?;
 
-    let lock = project.lock(options.lock_label)?;
-    let (plan, pending) = plan_removal(&project.metadata().read()?)?;
-    if pending != before {
-        return Err(Error::RemovalPlanChanged.into());
-    }
+        let lock = project.lock(options.lock_label)?;
+        let (plan, pending) = plan_removal(&project.metadata().read()?)?;
+        if pending != before {
+            return Err(Error::RemovalPlanChanged.into());
+        }
 
-    let wt = target.worktree().map_err(RemovalError::Worktree)?;
-    let branch = wt.get_branch();
-    wt.remove_worktree(&lock, options.force)
-        .map_err(RemovalError::Worktree)?;
-    let mut report = RemovalReport {
-        removed: RemovedWorkspace {
+        let worktree_error = |source| Error::RemoveWorktree {
+            workspace: target.full_name(),
+            source: Box::new(source),
+        };
+        let wt = target.worktree().map_err(worktree_error)?;
+        let branch = wt.get_branch();
+        wt.remove_worktree(&lock, options.force)
+            .map_err(worktree_error)?;
+        let removed = report.removed.insert(RemovedWorkspace {
             workspace: target.name().to_string(),
-            path: target.path(),
+            path: target.path().display().to_string(),
             branch,
             deleted_branch: None,
-        },
-        reparented: Vec::new(),
-        completion_error: None,
-    };
+        });
 
-    let cleanup = || {
-        project.metadata().update(&lock, |meta| {
-            plan.apply(meta);
-            meta.workspaces.remove(target.name());
-            Ok(())
-        })?;
-        report.reparented.extend(
-            plan.reparented()
-                .map(|(child, parent)| ReparentedWorkspace {
+        let cleanup = || {
+            project.metadata().update(&lock, |meta| {
+                plan.apply(meta);
+                meta.workspaces.remove(target.name());
+                Ok(())
+            })?;
+            report.metadata_updated = true;
+            report
+                .reparented
+                .extend(plan.reparented().map(|(child, parent)| ParentChange {
                     workspace: child.to_string(),
                     parent: parent.map(str::to_string),
-                }),
-        );
+                }));
 
-        if options.delete_branch
-            && let Some(branch) = report.removed.branch.clone()
-        {
-            match project.delete_branch(&lock, &branch) {
-                Ok(()) => report.removed.deleted_branch = Some(branch),
-                Err(error) => warn(BranchDeletionWarning {
-                    workspace: target.clone(),
-                    branch,
-                    error,
-                }),
+            if options.delete_branch
+                && let Some(branch) = removed.branch.clone()
+            {
+                match project.delete_branch(&lock, &branch) {
+                    Ok(()) => removed.deleted_branch = Some(branch),
+                    Err(error) => warn(BranchDeletionWarning {
+                        workspace: target.clone(),
+                        branch,
+                        error,
+                    }),
+                }
             }
-        }
-        let state = target.state_path();
-        if state.exists() {
-            std::fs::remove_dir_all(&state)?;
-        }
-        Ok(())
+            let state = target.state_path();
+            if state.exists() {
+                std::fs::remove_dir_all(&state)?;
+                report.state_removed = true;
+            }
+            Ok(())
+        };
+        cleanup().map_err(Failure::Cleanup)?;
+        drop(lock);
+        report
+            .hooks
+            .run_post(hooks, &pending)
+            .map_err(Failure::PostHook)
     };
-    let result = cleanup();
-    drop(lock);
-    report.completion_error = result.and_then(|()| run_post_hooks(hooks, &pending)).err();
-    Ok(RemovalOutcome::Removed(report))
+    match run() {
+        Ok(()) => Ok(RemovalOutcome::Removed(report)),
+        Err(failure) => {
+            let has_result = report.removed.is_some() || !report.hooks.is_empty();
+            Err(OperationError::new(failure, has_result.then_some(report)).into())
+        }
+    }
 }

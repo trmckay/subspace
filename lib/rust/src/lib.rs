@@ -17,6 +17,8 @@ pub mod hook;
 /// Project metadata.
 pub mod metadata;
 mod name;
+/// Shared operation result and failure types.
+pub mod operation;
 /// Global path resolution through the XDG base directories.
 pub mod paths;
 /// Project discovery and structure.

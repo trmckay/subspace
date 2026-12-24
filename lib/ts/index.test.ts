@@ -384,7 +384,8 @@ test("runs the binding against the real CLI for reads, errors, and cancellation"
 		assert.equal(reset.error, undefined, JSON.stringify(reset.error));
 		await writeFile(hookConfig, JSON.stringify({ hooks: { workspace_remove_pre: "false" } }));
 		const stopped = await runAction({ action: "remove", project: "renamed", target: "child" }, options);
-		assert.ok(stopped.error);
+		assert.equal(stopped.error?.code, "pre_hook_failed");
+		assert.equal(stopped.result, undefined);
 		assert.ok(await readFile(join(root, "worktrees/child/.git"), "utf8"));
 		assert.ok(await readFile(join(root, "worktrees/grandchild/.git"), "utf8"));
 		assert.deepEqual((await runAction({ action: "list", project: "renamed" }, options)).result, [
@@ -394,7 +395,25 @@ test("runs the binding against the real CLI for reads, errors, and cancellation"
 		]);
 		await writeFile(hookConfig, JSON.stringify({ hooks: { workspace_remove_post: "false" } }));
 		const removed = await runAction({ action: "remove", project: "renamed", target: "child" }, options);
-		assert.ok(removed.error);
+		assert.equal(removed.error?.code, "post_hook_failed");
+		assert.deepEqual(removed.error?.details, {
+			result: {
+				project: "renamed",
+				removed: {
+					workspace: "child",
+					path: join(root, "worktrees/child"),
+					branch: "child",
+					deleted_branch: "child",
+				},
+				reparented: [{ workspace: "grandchild", parent: "main" }],
+				metadata_updated: true,
+				state_removed: false,
+				pre_hooks: [],
+				post_hooks: [
+					{ event: "workspace_remove_post", workspace: "child", status: { kind: "exited", code: 1 }, stderr: "" },
+				],
+			},
+		});
 		assert.ok(await readFile(join(root, "worktrees/grandchild/.git"), "utf8"));
 		const remaining = await runAction({ action: "list", project: "renamed" }, options);
 		assert.deepEqual(remaining.result, [
@@ -413,6 +432,10 @@ test("runs the binding against the real CLI for reads, errors, and cancellation"
 				deleted_branch: "grandchild",
 			},
 			reparented: [],
+			metadata_updated: true,
+			state_removed: false,
+			pre_hooks: [],
+			post_hooks: [],
 		});
 
 		const controller = new AbortController();

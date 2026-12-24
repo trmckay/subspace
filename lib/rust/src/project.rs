@@ -399,25 +399,23 @@ pub fn create_project(
         result => result?,
     }
     if let Err(e) = std::fs::create_dir(project.worktrees_path()) {
-        let _ = std::fs::remove_dir_all(project.path());
-        return Err(e.into());
+        return Err(rollback_creation(e.into(), [project.path()]));
     }
     let state = project.state_path();
     let reserve =
         std::fs::create_dir_all(state.parent().unwrap()).and_then(|_| std::fs::create_dir(&state));
     if let Err(e) = reserve {
-        let _ = std::fs::remove_dir_all(project.path());
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            return Err(Error::ProjectExists(project.name().to_string()));
-        }
-        return Err(e.into());
+        let error = if e.kind() == std::io::ErrorKind::AlreadyExists {
+            Error::ProjectExists(project.name().to_string())
+        } else {
+            e.into()
+        };
+        return Err(rollback_creation(error, [project.path()]));
     }
     let lock = match project.lock(holder) {
         Ok(lock) => lock,
         Err(e) => {
-            let _ = std::fs::remove_dir_all(project.path());
-            let _ = std::fs::remove_dir_all(&state);
-            return Err(e);
+            return Err(rollback_creation(e, [project.path(), &state]));
         }
     };
 
@@ -425,9 +423,7 @@ pub fn create_project(
         Ok(root) => root,
         Err(e) => {
             drop(lock);
-            let _ = std::fs::remove_dir_all(project.path());
-            let _ = std::fs::remove_dir_all(&state);
-            return Err(e);
+            return Err(rollback_creation(e, [project.path(), &state]));
         }
     };
 
@@ -436,13 +432,32 @@ pub fn create_project(
         Ok(())
     }) {
         drop(lock);
-        let _ = std::fs::remove_dir_all(project.path());
-        let _ = std::fs::remove_dir_all(&state);
-        return Err(e);
+        return Err(rollback_creation(e, [project.path(), &state]));
     }
 
     let workspace = Workspace::new(project.clone(), root);
     Ok((project, lock, workspace))
+}
+
+pub(crate) fn rollback_creation<'a>(
+    source: Error,
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> Error {
+    let failures: Vec<_> = paths
+        .into_iter()
+        .filter_map(|path| {
+            let error = std::fs::remove_dir_all(path).err()?;
+            (error.kind() != std::io::ErrorKind::NotFound).then(|| (path.to_path_buf(), error))
+        })
+        .collect();
+    if failures.is_empty() {
+        source
+    } else {
+        Error::ProjectCreationRollback {
+            source: Box::new(source),
+            failures,
+        }
+    }
 }
 
 fn project_git<I, S>(anchor: &Worktree, _lock: &ProjectLock, args: I) -> Result<()>
