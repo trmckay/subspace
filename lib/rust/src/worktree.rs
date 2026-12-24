@@ -131,9 +131,7 @@ impl Worktree {
             Ok(branch) => branch,
             Err(_) => return Ok(None),
         };
-        let Some(name) = branch.name()? else {
-            return Ok(None);
-        };
+        let name = branch.name()?;
         let sha = Sha::new(branch.get().peel_to_commit()?.id());
         Ok(Some(Branch::new(name.to_string(), sha)))
     }
@@ -151,7 +149,7 @@ impl Worktree {
         let mut matches = Vec::new();
         let remotes = self.repo.remotes()?;
         for remote in remotes.iter() {
-            let Ok(Some(remote)) = remote else { continue };
+            let Ok(remote) = remote else { continue };
             if let Some(branch) =
                 self.find_branch(&format!("{remote}/{spec}"), BranchType::Remote)?
             {
