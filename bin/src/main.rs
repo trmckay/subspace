@@ -14,15 +14,25 @@ use subspace::{
     error::Error,
     git::GitFileStatus,
     hook::{
-        Fields, HookRunner, Kind as HookKind, Phase, Stdout as HookStdout, removal_hooks,
-        run_post_hooks, workspace_fields,
+        Fields, HookReports, HookRunner, Kind as HookKind, Stdout as HookStdout, project_fields,
+        removal_hooks, workspace_fields,
     },
     metadata::{IntegrationState, ParentEdge, ProjectMeta, SquashMode, WorkspaceMeta},
-    paths,
-    project::{
-        Project, ProjectLock, create_project, move_target_path, rename_target_path,
-        validate_project_name,
+    operation::{
+        MutationProgress, OperationResult,
+        preview::{
+            IntegrationEffect, MergeEffect, PreviewEffect, ProjectCloneEffect, ProjectEffect,
+            ProjectInitEffect, ProjectMoveEffect, ProjectRemovalEffect, ProjectRenameEffect,
+            RebaseEffect, SettingEffect, SnapshotCreationEffect, SnapshotEffect,
+            SnapshotRestoreEffect, WorkspaceCreationEffect, WorkspaceEffect,
+            WorkspaceRemovalEffect, WorkspaceRemovalTarget, WorkspaceRenameEffect,
+            WorkspaceRepairEffect,
+        },
+        project as project_operation, query, results,
+        setting::{self, SettingChange},
     },
+    paths,
+    project::{Project, ProjectLock, move_target_path, rename_target_path, validate_project_name},
     registry::{GlobalState, Registry},
     removal::{RemovalError, RemovalOptions, RemovalOutcome, remove_workspace},
     revision::{Revision, Sha, StartPoint},
@@ -37,7 +47,6 @@ use subspace::{
 };
 
 mod format;
-mod machine;
 mod output;
 
 #[derive(Parser)]
@@ -730,8 +739,7 @@ fn mutation_action(cmd: &Cmd) -> Option<&'static str> {
     }
 }
 
-fn mutation_effects(state: &GlobalState, cli: &Cli, action: &str) -> Result<serde_json::Value> {
-    let command = serde_json::to_value(&cli.command)?;
+fn mutation_effects(state: &GlobalState, cli: &Cli) -> Result<PreviewEffect> {
     match &cli.command {
         Cmd::Default { set: Some(name) } => {
             let ctx = resolve_context(state, cli)?;
@@ -739,24 +747,39 @@ fn mutation_effects(state: &GlobalState, cli: &Cli, action: &str) -> Result<serd
             let old = project.default_workspace()?.map(|ws| ws.name().to_string());
             let target = Workspace::get(project, name)
                 .ok_or_else(|| anyhow::anyhow!("workspace not found: {name}"))?;
-            Ok(
-                serde_json::json!({"kind":"setting", "setting":"default", "project":project.name(), "from":old, "to":target.name()}),
-            )
+            Ok(PreviewEffect::Setting(SettingEffect {
+                setting: "default",
+                project: project.name().to_string(),
+                workspace: None,
+                from: old,
+                to: Some(target.name().to_string()),
+            }))
         }
         Cmd::BranchPrefix { set, unset } if set.is_some() || *unset => {
             let ctx = resolve_context(state, cli)?;
             let project = ctx.scope.project();
-            Ok(
-                serde_json::json!({"kind":"setting", "setting":"branch_prefix", "project":project.name(), "from":project.branch_prefix()?, "to":if *unset { None } else { set.clone() }}),
-            )
+            Ok(PreviewEffect::Setting(SettingEffect {
+                setting: "branch_prefix",
+                project: project.name().to_string(),
+                workspace: None,
+                from: project.branch_prefix()?,
+                to: if *unset { None } else { set.clone() },
+            }))
         }
         Cmd::WorkspaceBranch { set, unset } if set.is_some() || *unset => {
             let ctx = resolve_context(state, cli)?;
             let ws = ctx.scope.require_workspace()?;
             let meta = ws.project().metadata().read()?;
-            Ok(
-                serde_json::json!({"kind":"setting", "setting":"workspace_branch", "project":ws.project().name(), "workspace":ws.name(), "from":meta.workspaces.get(ws.name()).and_then(|entry| entry.branch.as_deref()), "to":if *unset { None } else { set.as_deref() }}),
-            )
+            Ok(PreviewEffect::Setting(SettingEffect {
+                setting: "workspace_branch",
+                project: ws.project().name().to_string(),
+                workspace: Some(ws.name().to_string()),
+                from: meta
+                    .workspaces
+                    .get(ws.name())
+                    .and_then(|entry| entry.branch.clone()),
+                to: if *unset { None } else { set.clone() },
+            }))
         }
         Cmd::Project { action } => {
             let effect = match action {
@@ -767,7 +790,13 @@ fn mutation_effects(state: &GlobalState, cli: &Cli, action: &str) -> Result<serd
                     let path = state
                         .get(name)
                         .ok_or_else(|| Error::ProjectNotFound(name.clone()))?;
-                    serde_json::json!({"operation":"remove", "name":name, "path":path, "remove_directory":remove_directory, "config":paths::project_config_dir(name)?, "state":paths::project_state_dir(name)?})
+                    ProjectEffect::Remove(ProjectRemovalEffect {
+                        name: name.clone(),
+                        path: path.to_path_buf(),
+                        remove_directory: *remove_directory,
+                        config: paths::project_config_dir(name)?,
+                        state: paths::project_state_dir(name)?,
+                    })
                 }
                 ProjectAction::Rename {
                     name,
@@ -780,24 +809,38 @@ fn mutation_effects(state: &GlobalState, cli: &Cli, action: &str) -> Result<serd
                     } else {
                         rename_target_path(&old, new_name)?
                     };
-                    serde_json::json!({"operation":"rename", "from":name, "to":new_name, "old_path":old.path(), "new_path":path, "move":!no_move})
+                    ProjectEffect::Rename(ProjectRenameEffect {
+                        from: name.clone(),
+                        to: new_name.clone(),
+                        old_path: old.path().to_path_buf(),
+                        new_path: path,
+                        moves: !no_move,
+                    })
                 }
                 ProjectAction::Move { name, dir } => {
                     let old = registered_project(state, name)?;
-                    serde_json::json!({"operation":"move", "name":name, "old_path":old.path(), "new_path":move_target_path(&old, &PathBuf::from(dir).canonicalize()?)?})
+                    ProjectEffect::Move(ProjectMoveEffect {
+                        name: name.clone(),
+                        old_path: old.path().to_path_buf(),
+                        new_path: move_target_path(&old, &PathBuf::from(dir).canonicalize()?)?,
+                    })
                 }
                 ProjectAction::Clone { remote, dir, name } => {
                     let name = name.as_deref().unwrap_or_else(|| derive_clone_name(remote));
-                    serde_json::json!({"operation":"clone", "remote":remote, "name":name, "path":project_clone_path(dir.as_deref(), name)?})
+                    ProjectEffect::Clone(ProjectCloneEffect {
+                        remote: remote.clone(),
+                        name: name.to_string(),
+                        path: project_clone_path(dir.as_deref(), name)?,
+                    })
                 }
                 ProjectAction::Init { path, name } => {
                     let path = PathBuf::from(path);
                     let name = project_init_name(&path, name.as_deref())?;
-                    serde_json::json!({"operation":"init", "name":name, "path":path})
+                    ProjectEffect::Init(ProjectInitEffect { name, path })
                 }
                 _ => unreachable!(),
             };
-            Ok(serde_json::json!({"kind":"project", "project":effect}))
+            Ok(PreviewEffect::Project { project: effect })
         }
         Cmd::Add { args, .. } | Cmd::Branch { args } | Cmd::Clone { args } => {
             let ctx = resolve_context(state, cli)?;
@@ -832,9 +875,26 @@ fn mutation_effects(state: &GlobalState, cli: &Cli, action: &str) -> Result<serd
             let child = parent_of
                 .map(|s| ctx.resolve_target(state, s, TargetScope::SameProject))
                 .transpose()?;
-            Ok(
-                serde_json::json!({"kind":"workspace", "operation":if matches!(cli.command, Cmd::Clone { .. }) { "clone" } else { "add" }, "project":project.name(), "name":args.name, "path":Workspace::new(project.clone(), args.name.clone()).path(), "parent":parent_name, "parent_of":child.map(|ws| ws.name().to_string()), "ref":args.git_ref, "branch":args.branch, "detach":args.detach, "staged":args.staged, "unstaged":args.unstaged, "untracked":args.untracked}),
-            )
+            Ok({
+                let effect = WorkspaceCreationEffect {
+                    project: project.name().to_string(),
+                    name: args.name.clone(),
+                    path: Workspace::new(project.clone(), args.name.clone()).path(),
+                    parent: parent_name,
+                    parent_of: child.map(|ws| ws.name().to_string()),
+                    reference: args.git_ref.clone(),
+                    branch: args.branch.clone(),
+                    detach: args.detach,
+                    staged: args.staged,
+                    unstaged: args.unstaged,
+                    untracked: args.untracked,
+                };
+                PreviewEffect::Workspace(if matches!(cli.command, Cmd::Clone { .. }) {
+                    WorkspaceEffect::Clone(effect)
+                } else {
+                    WorkspaceEffect::Add(effect)
+                })
+            })
         }
         Cmd::Remove {
             target,
@@ -845,17 +905,41 @@ fn mutation_effects(state: &GlobalState, cli: &Cli, action: &str) -> Result<serd
             let project = ws.project();
             let meta = project.metadata().read()?;
             let plan = plan_reparents(std::slice::from_ref(&ws), &meta)?;
-            Ok(
-                serde_json::json!({"kind":"workspace", "operation":"remove", "project":project.name(), "target":{"name":ws.name(),"path":ws.path(),"branch":ws.worktree().ok().and_then(|wt| wt.get_branch())}, "delete_branch":!*keep_branch, "force":force, "reparented":plan.reparented().map(|(child,parent)| serde_json::json!({"workspace":child,"parent":parent})).collect::<Vec<_>>() }),
-            )
+            Ok(PreviewEffect::Workspace(WorkspaceEffect::Remove(
+                WorkspaceRemovalEffect {
+                    project: project.name().to_string(),
+                    target: WorkspaceRemovalTarget {
+                        name: ws.name().to_string(),
+                        path: ws.path(),
+                        branch: ws.worktree().ok().and_then(|wt| wt.get_branch()),
+                    },
+                    delete_branch: !keep_branch,
+                    force: *force,
+                    reparented: plan
+                        .reparented()
+                        .map(|(workspace, parent)| results::ParentChange {
+                            workspace: workspace.to_string(),
+                            parent: parent.map(str::to_string),
+                        })
+                        .collect(),
+                },
+            )))
         }
         Cmd::Rename { target, new_name } => {
             let ws = resolve_workspace(state, cli, target)?;
             let project = ws.project();
             let meta = project.metadata().read()?;
-            Ok(
-                serde_json::json!({"kind":"workspace","operation":"rename","project":project.name(),"from":ws.name(),"to":new_name,"old_path":ws.path(),"new_path":Workspace::new(project.clone(),new_name.clone()).path(),"branch":ws.worktree()?.get_branch(),"parent":ws.parent_workspace(&meta).map(|p|p.name().to_string())}),
-            )
+            Ok(PreviewEffect::Workspace(WorkspaceEffect::Rename(
+                WorkspaceRenameEffect {
+                    project: project.name().to_string(),
+                    from: ws.name().to_string(),
+                    to: new_name.clone(),
+                    old_path: ws.path(),
+                    new_path: Workspace::new(project.clone(), new_name.clone()).path(),
+                    branch: ws.worktree()?.get_branch(),
+                    parent: ws.parent_workspace(&meta).map(|p| p.name().to_string()),
+                },
+            )))
         }
         Cmd::Repair {
             project: name,
@@ -867,54 +951,64 @@ fn mutation_effects(state: &GlobalState, cli: &Cli, action: &str) -> Result<serd
             };
             let meta = p.metadata().read()?;
             let plan = plan_repair(&p, &meta)?;
-            Ok(
-                serde_json::json!({"kind":"workspace","operation":"repair","project":p.name(),"dry_run":false,"pruned":plan.pruned(),"reparented":plan.reparented().collect::<Vec<_>>() }),
-            )
+            Ok(PreviewEffect::Workspace(WorkspaceEffect::Repair(
+                WorkspaceRepairEffect {
+                    project: p.name().to_string(),
+                    dry_run: false,
+                    pruned: plan.pruned().to_vec(),
+                    reparented: plan
+                        .reparented()
+                        .map(|(ws, parent)| (ws.to_string(), parent.map(str::to_string)))
+                        .collect(),
+                },
+            )))
         }
         Cmd::Snapshot { action } => {
             let ctx = resolve_context(state, cli)?;
-            let project = ctx.scope.project().clone();
-            snapshot_effects(state, cli, &project, action.as_ref())
+            Ok(PreviewEffect::Snapshot(snapshot_effects(
+                state,
+                &ctx,
+                action.as_ref(),
+            )?))
         }
         Cmd::Merge { .. } | Cmd::Rebase { .. } => {
             unreachable!("merge and rebase previews use integration_preview")
         }
-        _ => Ok(serde_json::json!({"kind":action,"command":command})),
+        _ => unreachable!("action has no mutation preview"),
     }
 }
 
 fn snapshot_effects(
     state: &GlobalState,
-    cli: &Cli,
-    project: &Project,
+    ctx: &Context,
     action: Option<&SnapshotAction>,
-) -> Result<serde_json::Value> {
-    let ws = ctx_workspace(state, cli)?;
+) -> Result<SnapshotEffect> {
     match action {
-        None | Some(SnapshotAction::Create { git_ref: None }) => Ok(
-            serde_json::json!({"kind":"snapshot","operation":"create","workspace":ws.name(),"ref":"HEAD","resolved":ws.worktree()?.resolve_ref("HEAD")?.sha(),"path":project.snapshots_path()}),
-        ),
-        Some(SnapshotAction::Create {
-            git_ref: Some(reference),
-        }) => Ok(
-            serde_json::json!({"kind":"snapshot","operation":"create","workspace":ws.name(),"ref":reference,"resolved":ws.worktree()?.resolve_ref(reference)?.sha()}),
-        ),
-        Some(SnapshotAction::Restore { file, name }) => {
-            let snapshot = snapshot::find(project, file)?;
-            let commit = snapshot.commit(project)?;
-            Ok(
-                serde_json::json!({"kind":"snapshot","operation":"restore","file":file,"name":name.as_deref().unwrap_or(snapshot.workspace()),"ref":commit.sha()}),
-            )
+        None | Some(SnapshotAction::Create { .. }) => {
+            let git_ref = match action {
+                Some(SnapshotAction::Create { git_ref }) => git_ref.as_deref(),
+                _ => None,
+            };
+            let ws = ctx.scope.require_workspace()?;
+            let resolved = resolve_snapshot_ref(state, ctx, &ws.worktree()?, git_ref)?;
+            Ok(SnapshotEffect::Create(SnapshotCreationEffect {
+                workspace: ws.name().to_string(),
+                reference: git_ref.unwrap_or("HEAD").to_string(),
+                resolved: resolved.sha(),
+                path: git_ref.is_none().then(|| ws.project().snapshots_path()),
+            }))
         }
-        Some(SnapshotAction::List) => unreachable!(),
+        Some(SnapshotAction::Restore { file, name }) => {
+            let (name, commit) =
+                resolve_snapshot_restore(ctx.scope.project(), file, name.as_deref())?;
+            Ok(SnapshotEffect::Restore(SnapshotRestoreEffect {
+                file: file.clone(),
+                name,
+                reference: commit.sha(),
+            }))
+        }
+        Some(SnapshotAction::List) => unreachable!("snapshot list has no mutation preview"),
     }
-}
-
-fn ctx_workspace(state: &GlobalState, cli: &Cli) -> Result<Workspace> {
-    Ok(resolve_context(state, cli)?
-        .scope
-        .require_workspace()?
-        .clone())
 }
 
 fn mutation_confirmation(action: &str) -> String {
@@ -931,9 +1025,9 @@ fn cmd_mutation_preview(
     out: &mut output::Stdio,
     action: &str,
 ) -> Result<()> {
-    let effects = mutation_effects(state, cli, action)?;
-    out.success(&machine::IntegrationPreview {
-        plan: machine::IntegrationPlan {
+    let effects = mutation_effects(state, cli)?;
+    out.success(&results::IntegrationPreview {
+        plan: results::IntegrationPlan {
             effects,
             warnings: mutation_warnings(action),
             confirmation: mutation_confirmation(action),
@@ -1019,7 +1113,7 @@ fn merge_commits(
     Ok((wt.list_revisions(&anchor, source)?, Vec::new(), anchor))
 }
 
-fn integration_preview(state: &GlobalState, cli: &Cli) -> Result<machine::IntegrationPreview> {
+fn integration_preview(state: &GlobalState, cli: &Cli) -> Result<results::IntegrationPreview> {
     integration_preview_in_context(state, cli, resolve_context(state, cli)?)
 }
 
@@ -1027,7 +1121,7 @@ fn integration_preview_in_context(
     state: &GlobalState,
     cli: &Cli,
     ctx: Context,
-) -> Result<machine::IntegrationPreview> {
+) -> Result<results::IntegrationPreview> {
     let ws = ctx.scope.require_workspace()?;
     let project = ctx.scope.project();
     let meta = project.metadata().read()?;
@@ -1184,9 +1278,9 @@ fn integration_preview_in_context(
         }
         _ => unreachable!(),
     }
-    Ok(machine::IntegrationPreview {
-        plan: machine::IntegrationPlan {
-            effects: match &cli.command {
+    Ok(results::IntegrationPreview {
+        plan: results::IntegrationPlan {
+            effects: PreviewEffect::Integration(match &cli.command {
                 Cmd::Merge {
                     source,
                     squash,
@@ -1197,25 +1291,57 @@ fn integration_preview_in_context(
                     delete_branch,
                     all,
                     ..
-                } => serde_json::json!({
-                    "kind":"integration", "operation":"merge", "all":all, "source":ctx.resolve_target(state, source.as_deref().ok_or_else(|| anyhow::anyhow!("merge source required"))?, TargetScope::SameProject)?.name(), "destination":ws.name(),
-                    "source_path":ctx.resolve_target(state, source.as_deref().ok_or_else(|| anyhow::anyhow!("merge source required"))?, TargetScope::SameProject)?.path(), "destination_path":ws.path(),
-                    "squash":squash, "staged":staged, "unstaged":unstaged, "untracked":untracked, "remove":remove, "delete_branch":delete_branch,
-                    "applied_commits":applied.clone(), "dropped_commits":dropped.clone(), "changed_paths":changed.clone(), "overlap_paths":overlap.clone(),
-                    "requested_staged_paths":requested_staged.clone(), "requested_unstaged_paths":requested.clone(), "requested_untracked_paths":requested_untracked.clone(), "untracked_collisions":collisions.clone()
-                }),
+                } => {
+                    let source = ctx.resolve_target(
+                        state,
+                        source
+                            .as_deref()
+                            .ok_or_else(|| anyhow::anyhow!("merge source required"))?,
+                        TargetScope::SameProject,
+                    )?;
+                    IntegrationEffect::Merge(MergeEffect {
+                        all: *all,
+                        source: source.name().to_string(),
+                        destination: ws.name().to_string(),
+                        source_path: source.path(),
+                        destination_path: ws.path(),
+                        squash: *squash,
+                        staged: *staged,
+                        unstaged: *unstaged,
+                        untracked: *untracked,
+                        remove: *remove,
+                        delete_branch: *delete_branch,
+                        applied_commits: applied.clone(),
+                        dropped_commits: dropped.clone(),
+                        changed_paths: changed.clone(),
+                        overlap_paths: overlap.clone(),
+                        requested_staged_paths: requested_staged.clone(),
+                        requested_unstaged_paths: requested.clone(),
+                        requested_untracked_paths: requested_untracked.clone(),
+                        untracked_collisions: collisions.clone(),
+                    })
+                }
                 Cmd::Rebase {
                     base,
                     all,
                     autosquash,
                     ..
-                } => serde_json::json!({
-                    "kind":"integration", "operation":"rebase", "action":"rebase",
-                    "workspace":ws.name(), "path":ws.path(), "base":base, "all":all, "autosquash":autosquash, "stopped":stopped,
-                    "applied_commits":applied.clone(), "dropped_commits":dropped.clone(), "changed_paths":changed.clone(), "overlap_paths":overlap.clone(), "anchors":anchors.clone()
+                } => IntegrationEffect::Rebase(RebaseEffect {
+                    action: "rebase",
+                    workspace: ws.name().to_string(),
+                    path: ws.path(),
+                    base: base.clone(),
+                    all: *all,
+                    autosquash: *autosquash,
+                    stopped,
+                    applied_commits: applied.clone(),
+                    dropped_commits: dropped.clone(),
+                    changed_paths: changed.clone(),
+                    overlap_paths: overlap.clone(),
+                    anchors: anchors.clone(),
                 }),
                 _ => unreachable!(),
-            },
+            }),
             warnings: Vec::new(),
             confirmation: format!("Apply the planned {}?", summary),
             applied_commits: applied,
@@ -1326,7 +1452,7 @@ fn machine_action_result(name: &str) -> &'static str {
     }
 }
 
-fn machine_capabilities() -> serde_json::Value {
+fn machine_capabilities() -> results::Capabilities {
     const READS: &[&str] = &[
         "current",
         "path",
@@ -1375,13 +1501,13 @@ fn machine_capabilities() -> serde_json::Value {
         "snapshotRestore",
     ];
     const COMMANDS: &[&str] = &[];
-    let groups = serde_json::json!({
-        "reads": READS,
-        "managedWrites": MANAGED_WRITES,
-        "integrations": INTEGRATIONS,
-        "commands": COMMANDS,
-    });
-    let mut actions = serde_json::Map::new();
+    let groups = results::ActionGroups {
+        reads: READS,
+        managed_writes: MANAGED_WRITES,
+        integrations: INTEGRATIONS,
+        commands: COMMANDS,
+    };
+    let mut actions = BTreeMap::new();
     for (group, names) in [
         ("reads", READS),
         ("managedWrites", MANAGED_WRITES),
@@ -1400,27 +1526,27 @@ fn machine_capabilities() -> serde_json::Value {
                 "write"
             };
             actions.insert(
-                (*name).to_string(),
-                serde_json::json!({
-                    "description": format!("Run the {name} machine action."),
-                    "group": group,
-                    "effect": effect,
-                    "fields": machine_action_fields(name),
-                    "required": machine_action_required(name),
-                    "constraints": machine_action_constraints(name),
-                    "arguments": [name],
-                    "result": machine_action_result(name),
-                }),
+                *name,
+                results::ActionCapability {
+                    description: format!("Run the {name} machine action."),
+                    group,
+                    effect,
+                    fields: machine_action_fields(name),
+                    required: machine_action_required(name),
+                    constraints: machine_action_constraints(name),
+                    arguments: [name],
+                    result: machine_action_result(name),
+                },
             );
         }
     }
-    serde_json::json!({
-        "protocol": "subspace-json",
-        "version": 2,
-        "features": ["action-contract", "direct-mutation", "mutation-preview"],
-        "groups": groups,
-        "actions": actions,
-    })
+    results::Capabilities {
+        protocol: "subspace-json",
+        version: 2,
+        features: &["action-contract", "direct-mutation", "mutation-preview"],
+        groups,
+        actions,
+    }
 }
 
 fn run(cli: &Cli, out: &mut output::Stdio) -> Result<()> {
@@ -1455,7 +1581,11 @@ fn run(cli: &Cli, out: &mut output::Stdio) -> Result<()> {
     } else {
         HookStdout::Inherit
     };
-    let hooks = HookRunner::new(global.hooks().clone(), hook_stdout);
+    let hooks = HookRunner::with_live_stderr(global.hooks().clone(), hook_stdout, |bytes| {
+        let mut stderr = io::stderr().lock();
+        let _ = stderr.write_all(bytes);
+        let _ = stderr.flush();
+    });
 
     match &cli.command {
         Cmd::Capabilities => unreachable!("capabilities returned before command dispatch"),
@@ -1533,7 +1663,7 @@ fn run(cli: &Cli, out: &mut output::Stdio) -> Result<()> {
             force,
             ..
         } if *resume || *abort => {
-            cmd_integration_recovery(&state, cli, out, "merge", *resume, *force)
+            cmd_integration_recovery(&state, cli, &hooks, out, "merge", *resume, *force)
         }
         Cmd::Merge {
             source,
@@ -1573,7 +1703,7 @@ fn run(cli: &Cli, out: &mut output::Stdio) -> Result<()> {
             force,
             ..
         } if *resume || *abort => {
-            cmd_integration_recovery(&state, cli, out, "rebase", *resume, *force)
+            cmd_integration_recovery(&state, cli, &hooks, out, "rebase", *resume, *force)
         }
         Cmd::Rebase {
             base,
@@ -1599,36 +1729,25 @@ fn run(cli: &Cli, out: &mut output::Stdio) -> Result<()> {
 }
 
 fn cmd_current(state: &GlobalState, out: &mut output::Stdio) -> Result<()> {
-    let cwd = std::env::current_dir()?;
-    let scope = Scope::from_path(state, &cwd)?;
-    let scope = scope.ok_or_else(|| anyhow::anyhow!("scope is not a workspace"))?;
+    let scope = Scope::from_path(state, &std::env::current_dir()?)?
+        .ok_or_else(|| anyhow::anyhow!("scope is not a workspace"))?;
     let ws = scope
         .workspace()
         .ok_or_else(|| anyhow::anyhow!("scope is not a workspace"))?;
-    let name = ws.full_name();
-    if out.json() {
-        out.success(&machine::CurrentJson {
-            project: ws.project().name(),
-            name: ws.name(),
-        })?;
-    } else {
-        out.report(&name);
+    let result = query::current_workspace(ws);
+    if !out.json() {
+        out.report(&format!("{}/{}", result.project, result.name));
     }
-    Ok(())
+    out.success(&result)
 }
 
 fn cmd_path(state: &GlobalState, cli: &Cli, out: &mut output::Stdio) -> Result<()> {
     let ctx = resolve_context(state, cli)?;
-    let (path, scope) = match &ctx.scope {
-        Scope::Workspace(ws) => (ws.path().display().to_string(), "workspace"),
-        Scope::Project(p) => (p.path().display().to_string(), "project"),
-    };
-    if out.json() {
-        out.success(&machine::PathJson { path, scope })?;
-    } else {
-        out.report(&path);
+    let result = query::scope_path(&ctx.scope);
+    if !out.json() {
+        out.report(&result.path);
     }
-    Ok(())
+    out.success(&result)
 }
 
 fn cmd_project(
@@ -1646,15 +1765,11 @@ fn cmd_project(
             let cwd = std::env::current_dir()?;
             let scope = Scope::from_path(state, &cwd)?;
             let scope = scope.ok_or_else(|| anyhow::anyhow!("scope is not a project"))?;
-            let project = scope.project();
-            if out.json() {
-                out.success(&machine::ProjectJson {
-                    project: project.name(),
-                    path: project.path().display().to_string(),
-                })?;
-            } else {
-                out.report(project.name());
+            let result = query::current_project(scope.project());
+            if !out.json() {
+                out.report(result.project);
             }
+            out.success(&result)?;
         }
         ProjectAction::Remove {
             name,
@@ -1681,18 +1796,13 @@ fn cmd_project(
             cmd_project_move(state, registry, hooks, out, cmd, name, dir)?;
         }
         ProjectAction::List => {
-            let projects = Project::all(state)?;
-            if out.json() {
-                let map: BTreeMap<&str, String> = projects
-                    .iter()
-                    .map(|p| (p.name(), p.path().to_string_lossy().into_owned()))
-                    .collect();
-                out.success(&map)?;
-            } else {
-                for project in projects {
-                    out.report(project.name());
+            let result = query::projects(state)?;
+            if !out.json() {
+                for name in result.0.keys() {
+                    out.report(name);
                 }
             }
+            out.success(&result)?;
         }
         ProjectAction::Clone { remote, dir, name } => {
             cmd_project_clone(
@@ -1787,36 +1897,11 @@ fn cmd_project_remove<R: io::Write, D: io::Write, M: io::Write>(
         return Ok(());
     }
 
-    let fields = project_fields(&Project::new(name.to_string(), path.clone())?);
-    hooks.run(HookKind::ProjectRemove, Phase::Pre, &fields)?;
-
-    registry.update(|state| {
-        state.remove(name)?;
-        Ok(())
-    })?;
-    let mut removed = Vec::new();
-    if remove_directory {
-        std::fs::remove_dir_all(&path)?;
-        removed.push(path.display().to_string());
-        if config_dir.exists() {
-            std::fs::remove_dir_all(&config_dir)?;
-            removed.push(config_dir.display().to_string());
-        }
-        if state_dir.exists() {
-            std::fs::remove_dir_all(&state_dir)?;
-            removed.push(state_dir.display().to_string());
-        }
-    }
-    out.note(&format!("deregistered {name}"));
-    hooks.run(HookKind::ProjectRemove, Phase::Post, &fields)?;
-    if out.json() {
-        out.success(&machine::ProjectRemovedJson {
-            project: name,
-            path: path.display().to_string(),
-            removed,
-        })?;
-    }
-    Ok(())
+    let project = Project::new(name.to_string(), path)?;
+    let result = project_operation::remove(&project, registry, hooks, remove_directory, || {
+        out.note(&format!("deregistered {name}"));
+    });
+    out.operation_result(result)
 }
 
 /// Rewrites the worktree links that a move of the project directory breaks. Every linked worktree
@@ -1855,7 +1940,7 @@ fn registered_project(state: &GlobalState, name: &str) -> Result<Project> {
 fn rollback_relocation(
     project: &Project,
     new_path: &Path,
-    moved: bool,
+    directory_moved: &mut bool,
     undo: impl FnOnce() -> Result<()>,
     error: anyhow::Error,
 ) -> anyhow::Error {
@@ -1863,8 +1948,11 @@ fn rollback_relocation(
     if let Err(failure) = undo() {
         failures.push(format!("name-keyed files: {failure:#}"));
     }
-    if moved && let Err(failure) = std::fs::rename(new_path, project.path()) {
-        failures.push(format!("project directory: {failure}"));
+    if *directory_moved {
+        match std::fs::rename(new_path, project.path()) {
+            Ok(()) => *directory_moved = false,
+            Err(failure) => failures.push(format!("project directory: {failure}")),
+        }
     }
     if failures.is_empty() {
         error
@@ -1891,6 +1979,7 @@ fn relocate_project<U>(
     project: &Project,
     new_name: &str,
     new_path: &Path,
+    changes: &mut results::RelocationChanges,
     finish: impl FnOnce(&Project) -> Result<U>,
 ) -> Result<()>
 where
@@ -1899,9 +1988,9 @@ where
     let holder = lock_holder(&Scope::Project(project.clone()), cmd);
     let lock = project.lock(&holder)?;
     let target = Project::new(new_name.to_string(), new_path.to_path_buf())?;
-    let moved = new_path != project.path();
-    if moved {
+    if new_path != project.path() {
         std::fs::rename(project.path(), new_path)?;
+        changes.directory_moved = true;
     }
 
     let undo = match finish(&target) {
@@ -1910,7 +1999,7 @@ where
             return Err(rollback_relocation(
                 project,
                 new_path,
-                moved,
+                &mut changes.directory_moved,
                 || Ok(()),
                 error,
             ));
@@ -1924,13 +2013,14 @@ where
         return Err(rollback_relocation(
             project,
             new_path,
-            moved,
+            &mut changes.directory_moved,
             undo,
             error.into(),
         ));
     }
 
-    if moved {
+    changes.relocated = true;
+    if changes.directory_moved {
         repair_worktree_links(&target, &lock, out)?;
     }
     drop(lock);
@@ -2043,44 +2133,52 @@ fn cmd_project_rename(
     let old_state = project.state_path();
 
     let renamed = Project::new(new_name.to_string(), new_path.clone())?;
-    let fields = project_fields(&renamed)
-        .previous(project.name())
-        .previous_path(old_path.to_string_lossy());
-    hooks.run(HookKind::ProjectRename, Phase::Pre, &fields)?;
-
-    relocate_project(
-        registry,
-        out,
-        cmd,
-        &project,
-        new_name,
-        &new_path,
-        |renamed| {
-            relocate_project_metadata(
-                &old_config,
-                &renamed.metadata_config_path(),
-                &old_state,
-                &renamed.state_path(),
-            )
-        },
-    )?;
-
-    out.note(&format!("renamed {} -> {new_name}", project.name()));
-    if moved {
-        out.note(&format!("moved to {}", new_path.display()));
-    }
-
-    hooks.run(HookKind::ProjectRename, Phase::Post, &fields)?;
-
-    if out.json() {
-        out.success(&machine::ProjectRenameJson {
-            project: new_name,
-            previous: project.name(),
-            path: new_path.display().to_string(),
-            previous_path: old_path.display().to_string(),
-        })?;
-    }
-    Ok(())
+    let pending = [(
+        HookKind::ProjectRename,
+        project_fields(&renamed)
+            .previous(project.name())
+            .previous_path(old_path.to_string_lossy()),
+    )];
+    let mut report = results::ProjectRenameResult {
+        project: new_name,
+        previous: project.name(),
+        path: new_path.display().to_string(),
+        previous_path: old_path.display().to_string(),
+        changes: results::RelocationChanges::default(),
+        hooks: HookReports::default(),
+    };
+    let mut progress = MutationProgress::default();
+    let outcome: Result<()> = (|| {
+        progress.pre(hooks, &pending, &mut report.hooks)?;
+        let relocation = relocate_project(
+            registry,
+            out,
+            cmd,
+            &project,
+            new_name,
+            &new_path,
+            &mut report.changes,
+            |renamed| {
+                relocate_project_metadata(
+                    &old_config,
+                    &renamed.metadata_config_path(),
+                    &old_state,
+                    &renamed.state_path(),
+                )
+            },
+        );
+        if report.changes.relocated || report.changes.directory_moved {
+            progress.applied();
+        }
+        relocation?;
+        out.note(&format!("renamed {} -> {new_name}", project.name()));
+        if moved {
+            out.note(&format!("moved to {}", new_path.display()));
+        }
+        progress.post(hooks, &pending, &mut report.hooks)?;
+        Ok(())
+    })();
+    out.operation_result(progress.finish(report, outcome))
 }
 
 fn cmd_project_move(
@@ -2117,89 +2215,39 @@ fn cmd_project_move(
     let old_path = project.path().to_path_buf();
 
     let moved_project = Project::new(name.to_string(), new_path.clone())?;
-    let fields = project_fields(&moved_project).previous_path(old_path.to_string_lossy());
-    hooks.run(HookKind::ProjectMove, Phase::Pre, &fields)?;
-
-    relocate_project(registry, out, cmd, &project, name, &new_path, |_| {
-        Ok(|| Ok(()))
-    })?;
-
-    out.note(&format!("moved {name} to {}", new_path.display()));
-
-    hooks.run(HookKind::ProjectMove, Phase::Post, &fields)?;
-
-    if out.json() {
-        out.success(&machine::ProjectMoveJson {
-            project: name,
-            path: new_path.display().to_string(),
-            previous_path: old_path.display().to_string(),
-        })?;
-    }
-    Ok(())
-}
-
-fn rollback_new_project(project: &Project, error: anyhow::Error) -> anyhow::Error {
-    let mut failures = Vec::new();
-    for path in [project.path().to_path_buf(), project.state_path()] {
-        if let Err(cause) = std::fs::remove_dir_all(&path) {
-            failures.push(format!("{}: {cause}", path.display()));
-        }
-    }
-    if failures.is_empty() {
-        error
-    } else {
-        error.context(format!("project cleanup failed: {}", failures.join(", ")))
-    }
-}
-
-fn finish_new_project(
-    registry: &Registry,
-    hooks: &HookRunner,
-    out: &mut output::Stdio,
-    project: &Project,
-    lock: ProjectLock,
-    workspace: &Workspace,
-) -> Result<()> {
-    let registration = (|| {
-        let branch = workspace.name().to_string();
-        project.metadata().update(&lock, |meta| {
-            meta.workspaces
-                .entry(branch.clone())
-                .or_insert_with(WorkspaceMeta::default)
-                .branch = Some(branch.clone());
-            Ok(())
-        })?;
-
-        let canonical_path = project.path().canonicalize()?;
-        registry.update(|state| state.insert(project.name(), canonical_path.clone()))?;
-        Ok::<_, anyhow::Error>(canonical_path)
-    })();
-    let canonical_path = match registration {
-        Ok(path) => path,
-        Err(error) => {
-            drop(lock);
-            return Err(rollback_new_project(project, error));
-        }
+    let pending = [(
+        HookKind::ProjectMove,
+        project_fields(&moved_project).previous_path(old_path.to_string_lossy()),
+    )];
+    let mut report = results::ProjectMoveResult {
+        project: name,
+        path: new_path.display().to_string(),
+        previous_path: old_path.display().to_string(),
+        changes: results::RelocationChanges::default(),
+        hooks: HookReports::default(),
     };
-
-    drop(lock);
-
-    run_post_hooks(
-        hooks,
-        &[
-            (HookKind::ProjectAdd, project_fields(project)),
-            (HookKind::WorkspaceAdd, workspace_fields(workspace)),
-        ],
-    )?;
-
-    if out.json() {
-        out.success(&machine::ProjectCreatedJson {
-            project: project.name(),
-            path: canonical_path.display().to_string(),
-            workspace: workspace.name(),
-        })?;
-    }
-    Ok(())
+    let mut progress = MutationProgress::default();
+    let outcome: Result<()> = (|| {
+        progress.pre(hooks, &pending, &mut report.hooks)?;
+        let relocation = relocate_project(
+            registry,
+            out,
+            cmd,
+            &project,
+            name,
+            &new_path,
+            &mut report.changes,
+            |_| Ok(|| Ok(())),
+        );
+        if report.changes.relocated || report.changes.directory_moved {
+            progress.applied();
+        }
+        relocation?;
+        out.note(&format!("moved {name} to {}", new_path.display()));
+        progress.post(hooks, &pending, &mut report.hooks)?;
+        Ok(())
+    })();
+    out.operation_result(progress.finish(report, outcome))
 }
 
 /// The project name that a remote URL yields: the last path segment without any `.git` suffix.
@@ -2235,19 +2283,17 @@ fn cmd_project_clone(
         remote.to_string()
     };
     let path = project_clone_path(dir, name)?;
-    let planned = Project::new(name.to_string(), path.clone())?;
-    hooks.run(HookKind::ProjectAdd, Phase::Pre, &project_fields(&planned))?;
-    let holder = lock_holder(&Scope::Project(planned), cmd);
-    let (project, lock, workspace) =
-        create_project(name.to_string(), &path, &holder, |worktrees, _lock| {
+    let planned = Project::new(name.to_string(), path)?;
+    let holder = lock_holder(&Scope::Project(planned.clone()), cmd);
+    let result =
+        project_operation::create(&planned, registry, hooks, &holder, |worktrees, _lock| {
             let worktree = worktree::clone_repo(worktrees, &remote, &worktrees.join(".clone-tmp"))?;
             let branch = worktree.get_branch().unwrap_or_else(|| "main".to_string());
             validate_name(&branch)?;
             worktree::rename_worktree(worktree, &worktrees.join(&branch))?;
             Ok(branch)
-        })?;
-
-    finish_new_project(registry, hooks, out, &project, lock, &workspace)
+        });
+    out.operation_result(result)
 }
 
 fn cmd_project_init(
@@ -2264,11 +2310,10 @@ fn cmd_project_init(
     if registry.read()?.get(&name).is_some() {
         return Err(Error::ProjectExists(name).into());
     }
-    let planned = Project::new(name.clone(), path.clone())?;
-    hooks.run(HookKind::ProjectAdd, Phase::Pre, &project_fields(&planned))?;
-    let holder = lock_holder(&Scope::Project(planned), cmd);
-    let (project, lock, workspace) =
-        create_project(name.to_string(), &path, &holder, |worktrees, _lock| {
+    let planned = Project::new(name.clone(), path)?;
+    let holder = lock_holder(&Scope::Project(planned.clone()), cmd);
+    let result =
+        project_operation::create(&planned, registry, hooks, &holder, |worktrees, _lock| {
             let worktree = Worktree::init_empty(&worktrees.join(".init-tmp"))?;
             let branch = worktree
                 .head_branch_name()
@@ -2276,39 +2321,26 @@ fn cmd_project_init(
             validate_name(&branch)?;
             worktree::rename_worktree(worktree, &worktrees.join(&branch))?;
             Ok(branch)
-        })?;
-
-    finish_new_project(registry, hooks, out, &project, lock, &workspace)
+        });
+    out.operation_result(result)
 }
 
 fn cmd_root(state: &GlobalState, cli: &Cli, out: &mut output::Stdio) -> Result<()> {
     let ctx = resolve_context(state, cli)?;
-    let ws = ctx.scope.require_workspace()?;
-    let meta = ws.project().metadata().read()?;
-    let root = ws.root_workspace(&meta)?;
-    if out.json() {
-        out.success(&machine::NameJson { name: root.name() })?;
-    } else {
-        out.report(root.name());
+    let result = query::root(ctx.scope.require_workspace()?)?;
+    if !out.json() {
+        out.report(&result.name);
     }
-    Ok(())
+    out.success(&result)
 }
 
 fn cmd_parent(state: &GlobalState, cli: &Cli, out: &mut output::Stdio) -> Result<()> {
     let ctx = resolve_context(state, cli)?;
-    let ws = ctx.scope.require_workspace()?;
-    let meta = ws.project().metadata().read()?;
-    let parent = ws
-        .parent_workspace(&meta)
-        .ok_or_else(|| anyhow::anyhow!("{} has no parent workspace", ws.name()))?;
-    if out.json() {
-        out.success(&machine::NameJson {
-            name: parent.name(),
-        })?;
-    } else {
-        out.report(parent.name());
+    let result = query::parent(ctx.scope.require_workspace()?)?;
+    if !out.json() {
+        out.report(&result.name);
     }
-    Ok(())
+    out.success(&result)
 }
 
 fn cmd_default(
@@ -2318,39 +2350,19 @@ fn cmd_default(
     workspace: Option<&str>,
 ) -> Result<()> {
     let ctx = resolve_context(state, cli)?;
-    let project = ctx.scope.project();
-    let value = match workspace {
-        None => {
-            let ws = project.default_workspace()?.ok_or_else(|| {
-                anyhow::anyhow!("no default workspace configured for {}", project.name())
-            })?;
-            let name = ws.name().to_string();
-            if !out.json() {
-                out.report(&name);
-            }
-            name
-        }
-        Some(name) => {
-            if Workspace::get(project, name).is_none() {
-                bail!("workspace not found: {name}");
-            }
-            let lock = project.lock(&lock_holder(&ctx.scope, &cli.command))?;
-            project.metadata().update(&lock, |meta| {
-                meta.default = Some(name.to_string());
-                Ok(())
-            })?;
-            out.note(&format!("default workspace set to {name}"));
-            name.to_string()
-        }
-    };
-    if out.json() {
-        out.success(&machine::SettingJson {
-            project: project.name(),
-            setting: "default",
-            value: Some(&value),
-        })?;
+    let result = setting::default_workspace(
+        ctx.scope.project(),
+        workspace,
+        &lock_holder(&ctx.scope, &cli.command),
+    )?;
+    if let Some(name) = workspace {
+        out.note(&format!("default workspace set to {name}"));
+    } else if !out.json()
+        && let Some(name) = &result.value
+    {
+        out.report(name);
     }
-    Ok(())
+    out.success(&result)
 }
 
 fn cmd_branch_prefix(
@@ -2361,41 +2373,26 @@ fn cmd_branch_prefix(
     unset: bool,
 ) -> Result<()> {
     let ctx = resolve_context(state, cli)?;
-    let project = ctx.scope.project();
-    if !unset && value.is_none() {
-        let prefix = project.branch_prefix()?;
-        if out.json() {
-            out.success(&machine::SettingJson {
-                project: project.name(),
-                setting: "branch_prefix",
-                value: prefix.as_deref(),
-            })?;
-        } else if let Some(prefix) = &prefix {
-            out.report(prefix);
-        }
-        return Ok(());
+    let change = if unset || value.is_some() {
+        SettingChange::Write(value)
+    } else {
+        SettingChange::Read
+    };
+    let result = setting::branch_prefix(
+        ctx.scope.project(),
+        change,
+        &lock_holder(&ctx.scope, &cli.command),
+    )?;
+    if let Some(value) = value {
+        out.note(&format!("branch prefix set to {value}"));
+    } else if unset {
+        out.note("branch prefix cleared");
+    } else if !out.json()
+        && let Some(value) = &result.value
+    {
+        out.report(value);
     }
-    let lock = project.lock(&lock_holder(&ctx.scope, &cli.command))?;
-    project.metadata().update(&lock, |meta| {
-        meta.branch_prefix = if unset {
-            None
-        } else {
-            value.map(str::to_string)
-        };
-        Ok(())
-    })?;
-    match value {
-        Some(prefix) => out.note(&format!("branch prefix set to {prefix}")),
-        None => out.note("branch prefix cleared"),
-    }
-    if out.json() {
-        out.success(&machine::SettingJson {
-            project: project.name(),
-            setting: "branch_prefix",
-            value,
-        })?;
-    }
-    Ok(())
+    out.success(&result)
 }
 
 fn cmd_workspace_branch(
@@ -2417,79 +2414,48 @@ fn workspace_branch(
     value: Option<&str>,
     unset: bool,
 ) -> Result<()> {
-    let project = ws.project();
-    let branch = if value.is_some() || unset {
-        let lock = project.lock(&lock_holder(&Scope::Workspace(ws.clone()), &cli.command))?;
-        project.metadata().update(&lock, |meta| {
-            if let Some(branch) = value {
-                meta.workspaces
-                    .entry(ws.name().to_string())
-                    .or_default()
-                    .branch = Some(branch.to_string());
-            } else if let Some(entry) = meta.workspaces.get_mut(ws.name()) {
-                entry.branch = None;
-            }
-            Ok(())
-        })?;
-        match value {
-            Some(branch) => out.note(&format!("workspace branch set to {branch}")),
-            None => out.note("workspace branch cleared"),
-        }
-        value.map(str::to_string)
+    let change = if unset || value.is_some() {
+        SettingChange::Write(value)
     } else {
-        project
-            .metadata()
-            .read()?
-            .workspaces
-            .get(ws.name())
-            .and_then(|entry| entry.branch.clone())
+        SettingChange::Read
     };
-    if out.json() {
-        out.success(&machine::WorkspaceSettingJson {
-            project: project.name(),
-            workspace: ws.name(),
-            setting: "workspace_branch",
-            value: branch.as_deref(),
-        })?;
-    } else if value.is_none()
-        && !unset
-        && let Some(branch) = branch
+    let result = setting::workspace_branch(
+        ws,
+        change,
+        &lock_holder(&Scope::Workspace(ws.clone()), &cli.command),
+    )?;
+    if let Some(value) = value {
+        out.note(&format!("workspace branch set to {value}"));
+    } else if unset {
+        out.note("workspace branch cleared");
+    } else if !out.json()
+        && let Some(value) = &result.value
     {
-        out.report(&branch);
+        out.report(value);
     }
-    Ok(())
+    out.success(&result)
 }
 
 fn cmd_children(state: &GlobalState, cli: &Cli, out: &mut output::Stdio) -> Result<()> {
     let ctx = resolve_context(state, cli)?;
-    let ws = ctx.scope.require_workspace()?;
-    let meta = ws.project().metadata().read()?;
-    let children = ws.children(&meta)?;
-    if out.json() {
-        let names: Vec<&str> = children.iter().map(|ws| ws.name()).collect();
-        out.success(&names)?;
-    } else {
-        for child in &children {
-            out.report(child.name());
+    let result = query::children(ctx.scope.require_workspace()?)?;
+    if !out.json() {
+        for name in &result.0 {
+            out.report(name);
         }
     }
-    Ok(())
+    out.success(&result)
 }
 
 fn cmd_siblings(state: &GlobalState, cli: &Cli, out: &mut output::Stdio) -> Result<()> {
     let ctx = resolve_context(state, cli)?;
-    let ws = ctx.scope.require_workspace()?;
-    let meta = ws.project().metadata().read()?;
-    let siblings = ws.siblings(&meta)?;
-    if out.json() {
-        let names: Vec<&str> = siblings.iter().map(|ws| ws.name()).collect();
-        out.success(&names)?;
-    } else {
-        for sibling in &siblings {
-            out.report(sibling.name());
+    let result = query::siblings(ctx.scope.require_workspace()?)?;
+    if !out.json() {
+        for name in &result.0 {
+            out.report(name);
         }
     }
-    Ok(())
+    out.success(&result)
 }
 
 /// Prints the workspace names of the project. The machine result always names the parent edge.
@@ -2507,7 +2473,10 @@ fn cmd_list(state: &GlobalState, cli: &Cli, out: &mut output::Stdio, parents: bo
     };
     if out.json() {
         let names: Vec<&str> = workspaces.iter().map(|ws| ws.name()).collect();
-        out.success(&machine::list_entries_json(&names, edges.as_ref().unwrap()))?;
+        out.success(&results::WorkspaceList(results::workspace_list(
+            &names,
+            edges.as_ref().unwrap(),
+        )))?;
         return Ok(());
     }
     if let Some(edges) = &edges {
@@ -2537,7 +2506,7 @@ fn cmd_show(
         Some(workspace) => {
             let info = workspace.info(&meta)?;
             if out.json() {
-                out.success(&machine::workspace_json(&info, &meta, workspace.name()))?;
+                out.success(&results::workspace_status(&info, &meta, workspace.name()))?;
             } else {
                 println!(
                     "{}",
@@ -2560,14 +2529,14 @@ fn cmd_show(
             if out.json() {
                 let views: Vec<_> = workspaces
                     .iter()
-                    .map(|ws| machine::StatusEntryJson {
+                    .map(|ws| results::WorkspaceStatusEntry {
                         name: ws.name(),
                         status: info_map
                             .get(ws.name())
-                            .map(|info| machine::workspace_json(info, &meta, ws.name())),
+                            .map(|info| results::workspace_status(info, &meta, ws.name())),
                     })
                     .collect();
-                out.success(&views)?;
+                out.success(&results::ProjectStatus(views))?;
             } else {
                 for ws in &workspaces {
                     match info_map.get(ws.name()) {
@@ -2600,91 +2569,23 @@ fn inspect_in_context<R: Write, D: Write, M: Write>(
 ) -> Result<()> {
     match target {
         InspectTarget::Workspace => {
-            let ws = ctx.scope.require_workspace()?;
-            let meta = ws.project().metadata().read()?;
-            let info = ws.info(&meta)?;
-            let root = ws.root_workspace(&meta)?;
-            let children = ws
-                .children(&meta)?
-                .into_iter()
-                .map(|w| w.name().to_string())
-                .collect();
-            let head = ws.worktree()?.head()?;
-            let status = machine::workspace_json(&info, &meta, ws.name());
-            if out.json() {
-                out.success(&machine::WorkspaceInspection {
-                    project: ws.project().name().to_string(),
-                    name: ws.name().to_string(),
-                    path: ws.path().display().to_string(),
-                    branch: status.branch.map(str::to_string),
-                    head: head.sha(),
-                    parent: status.parent.as_ref().map(|p| p.name.clone()),
-                    root: root.name().to_string(),
-                    children,
-                    state_path: ws.state_path().display().to_string(),
-                    status: machine::WorkspaceJsonOwned {
-                        branch: status.branch.map(str::to_string),
-                        parent: status.parent,
-                        remote: status.remote,
-                        operation: status.operation,
-                        files: status.files,
-                    },
-                })?;
-            } else {
+            let result = query::inspect_workspace(ctx.scope.require_workspace()?)?;
+            if !out.json() {
                 out.report(&format!(
                     "{}/{} {}",
-                    ws.project().name(),
-                    ws.name(),
-                    ws.path().display()
+                    result.project, result.name, result.path
                 ));
             }
+            out.success(&result)
         }
         InspectTarget::Project => {
-            let project = ctx.scope.project();
-            let meta = project.metadata().read()?;
-            let workspaces = project.workspaces()?;
-            let known: HashSet<&str> = workspaces.iter().map(|w| w.name()).collect();
-            let edges = meta.edges(&known);
-            let plan = subspace::workspace::plan_repair(project, &meta)?;
-            if out.json() {
-                out.success(&machine::ProjectInspection {
-                    project: project.name().to_string(),
-                    path: project.path().display().to_string(),
-                    config_path: project.config_path().display().to_string(),
-                    state_path: project.state_path().display().to_string(),
-                    metadata_config_path: project.metadata_config_path().display().to_string(),
-                    metadata_state_path: project.metadata_state_path().display().to_string(),
-                    default: meta.default,
-                    branch_prefix: meta.branch_prefix,
-                    workspaces: workspaces
-                        .iter()
-                        .map(|ws| machine::ListEntryOwned {
-                            name: ws.name().to_string(),
-                            parent: edges.get(ws.name()).cloned(),
-                        })
-                        .collect(),
-                    configuration: machine::ConfigurationState {
-                        config_exists: project.config_path().exists(),
-                        state_exists: project.state_path().exists(),
-                    },
-                    repair: machine::RepairState {
-                        needed: !plan.is_empty(),
-                        pruned: plan.pruned().to_vec(),
-                        reparented: plan
-                            .reparented()
-                            .map(|(workspace, parent)| machine::ReparentOwned {
-                                workspace: workspace.to_string(),
-                                parent: parent.map(str::to_string),
-                            })
-                            .collect(),
-                    },
-                })?;
-            } else {
-                out.report(project.name());
+            let result = query::inspect_project(ctx.scope.project())?;
+            if !out.json() {
+                out.report(&result.project);
             }
+            out.success(&result)
         }
     }
-    Ok(())
 }
 
 fn cmd_tree(
@@ -2715,12 +2616,12 @@ fn cmd_tree(
                 }
             }
         }
-        out.success(&machine::tree_nodes_json(
+        out.success(&results::WorkspaceForest(results::workspace_tree(
             &trees,
             &info_map,
             &meta,
             mark_name.as_deref(),
-        ))?;
+        )))?;
         return Ok(());
     }
     for (i, tree) in trees.iter().enumerate() {
@@ -3062,7 +2963,7 @@ fn report_passthrough<R: io::Write, D: io::Write, M: io::Write>(
         out.failure("git", &format!("git {command} exited with status {code}"));
         return Ok(());
     }
-    out.success(&machine::GitPassthroughJson {
+    out.success(&results::GitQueryResult {
         command,
         range: rev,
         args,
@@ -3276,12 +3177,6 @@ fn resolve_start(
     })
 }
 
-/// The hook fields for `project`: its name, its path, and the env a hook gets (PROJECT_NAME,
-/// PROJECT_PATH, and PROJECT_CONFIG).
-fn project_fields(project: &Project) -> Fields {
-    Fields::new(project.name(), project.path().to_string_lossy()).env(project.identity_env())
-}
-
 /// Selects an add from a ref or a clone of the current workspace and its fork point.
 enum AddMode<'a> {
     Add {
@@ -3461,152 +3356,159 @@ fn cmd_add(
         }
         fields
     });
-    hooks.run(HookKind::WorkspaceAdd, Phase::Pre, &add_fields)?;
-    if let Some(fields) = &reparent_fields {
-        hooks.run(HookKind::WorkspaceReparent, Phase::Pre, fields)?;
-    }
-
-    let lock = project.lock(&lock_holder(&ctx.scope, &cli.command))?;
-
-    // `former_parent_edge` and `parent_ws` were read before the lock, and `plan_insert_parent`
-    // below feeds `former_parent_edge` into the new metadata. Re-read here and bail if the child's
-    // edge moved, or its former parent is gone, since the plan captured above is now stale.
-    if let Some(source) = &source
-        && source.parent_edge(&project.metadata().read()?) != source_edge
-    {
-        bail!("source workspace changed since the clone was planned\nrun it again");
-    }
-    if let Some(child) = &reparent_child {
-        let meta = project.metadata().read()?;
-        let parent_gone = parent_ws
-            .as_ref()
-            .is_some_and(|ws| Workspace::get(project, ws.name()).is_none());
-        if child.parent_edge(&meta) != former_parent_edge || parent_gone {
-            bail!("workspace changed since the add was planned\nrun it again");
-        }
-    }
-
-    if let Some(name) = &existing_branch
-        && (!anchor.has_branch(name) || anchor.resolve_start(name)?.sha() != start.sha())
-    {
-        bail!("branch '{name}' changed since the add was planned\nrun it again");
-    }
-
-    // Resolve the parent edge before anything lands on disk, so a failure here cannot leave half a
-    // workspace behind. For `--parent-of`, `plan_insert_parent` plans the edge after creation
-    // instead, because `start` is the tip of the former parent and cannot fail there.
-    let parent_edge = if reparent_child.is_some() {
-        None
-    } else {
-        match &parent_ws {
-            Some(_) if source.is_some() => source_edge.clone(),
-            Some(parent_ws) => match parent_ws.edge_for_child(&start) {
-                Ok(edge) => Some(edge),
-                Err(Error::NoCommonAncestor { .. }) => bail!(
-                    "start point '{start}' shares no history with parent workspace '{}'",
-                    parent_ws.name()
-                ),
-                Err(error) => return Err(error.into()),
-            },
-            None => None,
-        }
-    };
-
-    if new_ws.path().exists() {
-        bail!("workspace already exists: {}", name);
-    }
-
-    if detach {
-        new_ws.checkout_detached(&lock, &anchor, &start)?;
-    } else if let Some(existing) = &existing_branch {
-        new_ws.checkout_branch(&lock, &anchor, existing)?;
-    } else {
-        match &start {
-            StartPoint::Branch(existing) if branch.is_none() => {
-                new_ws.checkout_branch(&lock, &anchor, existing.name())?
-            }
-            StartPoint::RemoteBranch(remote) => {
-                new_ws.create_tracking_branch(&lock, &anchor, branch, remote.name())?
-            }
-            _ => new_ws.create_branch(&lock, &anchor, branch, &start)?,
-        }
-    }
-
-    let actual_branch = new_ws.worktree()?.get_branch();
-
-    // The edge of the child onto the new workspace is a new branch base off the current tip of the
-    // child, not the old base into its former parent. The history of the new workspace can diverge
-    // from the history of that former parent before it reaches the first anchor of the child.
-    let (parent_edge, reparent_child_edge) = match &reparent_child {
-        Some(child) => {
-            let (new_ws_edge, child_edge) =
-                plan_insert_parent(child, former_parent_edge.as_ref(), &new_ws)?;
-            (new_ws_edge, Some(child_edge))
-        }
-        None => (parent_edge, None),
-    };
-
-    if parent_edge.is_some() || actual_branch.is_some() || reparent_child.is_some() {
-        project.metadata().update(&lock, |meta| {
-            let ws_meta = meta
-                .workspaces
-                .entry(name.to_string())
-                .or_insert_with(WorkspaceMeta::default);
-            if let Some(branch) = &actual_branch {
-                ws_meta.branch = Some(branch.clone());
-            }
-            if let Some(parent_edge) = &parent_edge {
-                ws_meta.parent = Some(parent_edge.clone());
-            }
-            if let (Some(child), Some(edge)) = (&reparent_child, &reparent_child_edge) {
-                meta.workspaces
-                    .entry(child.name().to_string())
-                    .or_default()
-                    .parent = Some(edge.clone());
-            }
-            Ok(())
-        })?;
-    }
-
-    if staged || unstaged || untracked {
-        let from_ws = source
-            .or(parent_ws.as_ref())
-            .expect("checked working-tree source");
-        let new_wt = new_ws.worktree()?;
-        from_ws
-            .worktree()?
-            .merge_working_tree(&lock, &new_wt, staged, unstaged, untracked)?;
-        if staged || unstaged {
-            new_wt.unstage_all(&lock)?;
-        }
-    }
-
-    drop(lock);
     let mut pending = vec![(HookKind::WorkspaceAdd, add_fields)];
     if let Some(fields) = reparent_fields {
         pending.push((HookKind::WorkspaceReparent, fields));
     }
-    run_post_hooks(hooks, &pending)?;
+    let mut report = results::WorkspaceCreationResult {
+        project: project.name(),
+        workspace: new_ws.name(),
+        path: new_ws.path().display().to_string(),
+        branch: None,
+        parent: None,
+        reparented: Vec::new(),
+        worktree_created: false,
+        metadata_updated: false,
+        hooks: HookReports::default(),
+    };
+    let mut progress = MutationProgress::default();
+    let outcome: Result<()> = (|| {
+        progress.pre(hooks, &pending, &mut report.hooks)?;
+        let lock = project.lock(&lock_holder(&ctx.scope, &cli.command))?;
 
-    if out.json() {
-        let reparented = match (&reparent_child, &reparent_child_edge) {
-            (Some(child), Some(edge)) => vec![machine::ReparentJson {
-                workspace: child.name(),
-                parent: Some(edge.name.as_str()),
-            }],
-            _ => Vec::new(),
+        // `former_parent_edge` and `parent_ws` were read before the lock, and `plan_insert_parent`
+        // below feeds `former_parent_edge` into the new metadata. Re-read here and bail if the child's
+        // edge moved, or its former parent is gone, since the plan captured above is now stale.
+        if let Some(source) = &source
+            && source.parent_edge(&project.metadata().read()?) != source_edge
+        {
+            bail!("source workspace changed since the clone was planned\nrun it again");
+        }
+        if let Some(child) = &reparent_child {
+            let meta = project.metadata().read()?;
+            let parent_gone = parent_ws
+                .as_ref()
+                .is_some_and(|ws| Workspace::get(project, ws.name()).is_none());
+            if child.parent_edge(&meta) != former_parent_edge || parent_gone {
+                bail!("workspace changed since the add was planned\nrun it again");
+            }
+        }
+
+        if let Some(name) = &existing_branch
+            && (!anchor.has_branch(name) || anchor.resolve_start(name)?.sha() != start.sha())
+        {
+            bail!("branch '{name}' changed since the add was planned\nrun it again");
+        }
+
+        // Resolve the parent edge before anything lands on disk, so a failure here cannot leave half a
+        // workspace behind. For `--parent-of`, `plan_insert_parent` plans the edge after creation
+        // instead, because `start` is the tip of the former parent and cannot fail there.
+        let parent_edge = if reparent_child.is_some() {
+            None
+        } else {
+            match &parent_ws {
+                Some(_) if source.is_some() => source_edge.clone(),
+                Some(parent_ws) => match parent_ws.edge_for_child(&start) {
+                    Ok(edge) => Some(edge),
+                    Err(Error::NoCommonAncestor { .. }) => bail!(
+                        "start point '{start}' shares no history with parent workspace '{}'",
+                        parent_ws.name()
+                    ),
+                    Err(error) => return Err(error.into()),
+                },
+                None => None,
+            }
         };
-        out.success(&machine::WorkspaceCreatedJson {
-            project: project.name(),
-            workspace: new_ws.name(),
-            path: new_ws.path().display().to_string(),
-            branch: actual_branch.as_deref(),
-            parent: parent_edge.as_ref().map(|edge| edge.name.as_str()),
-            reparented,
-        })?;
-    }
 
-    Ok(())
+        if new_ws.path().exists() {
+            bail!("workspace already exists: {}", name);
+        }
+
+        let creation = if detach {
+            new_ws.checkout_detached(&lock, &anchor, &start)
+        } else if let Some(existing) = &existing_branch {
+            new_ws.checkout_branch(&lock, &anchor, existing)
+        } else {
+            match &start {
+                StartPoint::Branch(existing) if branch.is_none() => {
+                    new_ws.checkout_branch(&lock, &anchor, existing.name())
+                }
+                StartPoint::RemoteBranch(remote) => {
+                    new_ws.create_tracking_branch(&lock, &anchor, branch, remote.name())
+                }
+                _ => new_ws.create_branch(&lock, &anchor, branch, &start),
+            }
+        };
+        let worktree = new_ws.worktree();
+        let actual_branch = worktree.as_ref().ok().and_then(Worktree::get_branch);
+        if creation.is_ok() || worktree.is_ok() {
+            report.worktree_created = true;
+            report.branch = actual_branch.clone();
+            progress.applied();
+        }
+        creation?;
+        worktree?;
+
+        // The edge of the child onto the new workspace is a new branch base off the current tip of the
+        // child, not the old base into its former parent. The history of the new workspace can diverge
+        // from the history of that former parent before it reaches the first anchor of the child.
+        let (parent_edge, reparent_child_edge) = match &reparent_child {
+            Some(child) => {
+                let (new_ws_edge, child_edge) =
+                    plan_insert_parent(child, former_parent_edge.as_ref(), &new_ws)?;
+                (new_ws_edge, Some(child_edge))
+            }
+            None => (parent_edge, None),
+        };
+
+        if parent_edge.is_some() || actual_branch.is_some() || reparent_child.is_some() {
+            project.metadata().update(&lock, |meta| {
+                let ws_meta = meta
+                    .workspaces
+                    .entry(name.to_string())
+                    .or_insert_with(WorkspaceMeta::default);
+                if let Some(branch) = &actual_branch {
+                    ws_meta.branch = Some(branch.clone());
+                }
+                if let Some(parent_edge) = &parent_edge {
+                    ws_meta.parent = Some(parent_edge.clone());
+                }
+                if let (Some(child), Some(edge)) = (&reparent_child, &reparent_child_edge) {
+                    meta.workspaces
+                        .entry(child.name().to_string())
+                        .or_default()
+                        .parent = Some(edge.clone());
+                }
+                Ok(())
+            })?;
+            report.metadata_updated = true;
+            report.parent = parent_edge.as_ref().map(|edge| edge.name.clone());
+            if let (Some(child), Some(edge)) = (&reparent_child, &reparent_child_edge) {
+                report.reparented.push(results::ParentChange {
+                    workspace: child.name().to_string(),
+                    parent: Some(edge.name.clone()),
+                });
+            }
+        }
+
+        if staged || unstaged || untracked {
+            let from_ws = source
+                .or(parent_ws.as_ref())
+                .expect("checked working-tree source");
+            let new_wt = new_ws.worktree()?;
+            from_ws
+                .worktree()?
+                .merge_working_tree(&lock, &new_wt, staged, unstaged, untracked)?;
+            if staged || unstaged {
+                new_wt.unstage_all(&lock)?;
+            }
+        }
+
+        drop(lock);
+        progress.post(hooks, &pending, &mut report.hooks)?;
+        Ok(())
+    })();
+    out.operation_result(progress.finish(report, outcome))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3638,8 +3540,8 @@ fn cmd_remove<R: io::Write, D: io::Write, M: io::Write>(
         },
         |warning| out.diagnostic(&format!("git branch delete failed: {}", warning.error)),
     );
-    let report = match result {
-        Ok(RemovalOutcome::Removed(report)) => report,
+    let result = match result {
+        Ok(RemovalOutcome::Removed(report)) => Ok(report),
         Ok(RemovalOutcome::Declined) => {
             report_declined(
                 false,
@@ -3649,39 +3551,9 @@ fn cmd_remove<R: io::Write, D: io::Write, M: io::Write>(
             return Ok(());
         }
         Err(RemovalError::Confirmation(error)) => return Err(error),
-        Err(RemovalError::Preparation(error)) => return Err(error.into()),
-        Err(RemovalError::Worktree(error)) => {
-            bail!("failed to remove {}: {error:#}", target_ws.full_name());
-        }
+        Err(RemovalError::Operation(error)) => Err(error),
     };
-
-    if let Some(error) = report.completion_error {
-        return Err(error.into());
-    }
-
-    if out.json() {
-        let removed = machine::RemovedWorkspaceJson {
-            workspace: report.removed.workspace,
-            path: report.removed.path.display().to_string(),
-            branch: report.removed.branch,
-            deleted_branch: report.removed.deleted_branch,
-        };
-        let reparented = report
-            .reparented
-            .iter()
-            .map(|entry| machine::ReparentJson {
-                workspace: &entry.workspace,
-                parent: entry.parent.as_deref(),
-            })
-            .collect();
-        out.success(&machine::WorkspaceRemovedJson {
-            project: target_ws.project().name(),
-            removed,
-            reparented,
-        })?;
-    }
-
-    Ok(())
+    out.operation_result(result)
 }
 
 fn cmd_rename(
@@ -3694,22 +3566,13 @@ fn cmd_rename(
 ) -> Result<()> {
     let ws = resolve_workspace(state, cli, target)?;
     let holder = lock_holder(&Scope::Workspace(ws.clone()), &cli.command);
-    let renamed = ws.rename(new_name, hooks, &holder, |workspace| {
-        out.note(&format!("renamed to {}", workspace.full_name()));
-    })?;
-    renamed.post_hook?;
-
-    if out.json() {
-        out.success(&machine::WorkspaceRenameJson {
-            project: ws.project().name(),
-            workspace: renamed.workspace.name(),
-            previous: ws.name(),
-            path: renamed.workspace.path().display().to_string(),
-            previous_path: ws.path().display().to_string(),
-        })?;
-    }
-
-    Ok(())
+    let result = ws.rename(new_name, hooks, &holder, |report| {
+        out.note(&format!(
+            "renamed to {}/{}",
+            report.project, report.workspace
+        ));
+    });
+    out.operation_result(result)
 }
 
 /// The hook fields a repair pass earns, as one `workspace_remove` field set per pruned entry and
@@ -3772,77 +3635,101 @@ fn cmd_repair(
         let meta = project.metadata().read()?;
         let (anchor, relinks, plan) = plan_repair_pass(&project, &meta, out)?;
         report_repair(&plan, &relinks, out, true, anchor.is_some());
-        machine::report_repair_json(&project, &plan, &relinks, out, true, anchor.is_some())?;
+        out.success(&results::repair_result(
+            &project,
+            &plan,
+            &relinks,
+            true,
+            anchor.is_some(),
+        ))?;
         return Ok(());
     }
 
     // The pre hooks run before the lock, and every one of them runs before the first change. This
     // pass reports nothing, because the locked pass reports the plan. The locked pass plans again,
     // because this read takes no lock, and bails if the plan it finds there differs from this one.
-    let (pre_removed, pre_reparented, pre_relinks) = {
+    let mut report = results::RepairResult::new(&project, false);
+    let mut progress = MutationProgress::default();
+    let outcome: Result<()> = (|| {
+        let (pre_removed, pre_reparented, pre_relinks) = {
+            let meta = project.metadata().read()?;
+            let (_, relinks, plan) = plan_repair_pass(&project, &meta, out)?;
+            let (removed, reparented) = repair_fields(&project, &plan, &meta);
+            let pending: Vec<_> = removed
+                .iter()
+                .cloned()
+                .map(|fields| (HookKind::WorkspaceRemove, fields))
+                .chain(
+                    reparented
+                        .iter()
+                        .cloned()
+                        .map(|fields| (HookKind::WorkspaceReparent, fields)),
+                )
+                .chain(
+                    repair_relink_fields(&project, relinks.relinks())
+                        .into_iter()
+                        .map(|fields| (HookKind::WorkspaceRelink, fields)),
+                )
+                .collect();
+            progress.pre(hooks, &pending, &mut report.hooks)?;
+            (removed, reparented, relinks)
+        };
+
+        let lock = project.lock(&lock_holder(&scope, &cli.command))?;
         let meta = project.metadata().read()?;
-        let (_, relinks, plan) = plan_repair_pass(&project, &meta, out)?;
+        let (anchor, mut relinks, plan) = plan_repair_pass(&project, &meta, out)?;
         let (removed, reparented) = repair_fields(&project, &plan, &meta);
-        for fields in &removed {
-            hooks.run(HookKind::WorkspaceRemove, Phase::Pre, fields)?;
+        if (removed.as_slice(), reparented.as_slice(), &relinks)
+            != (
+                pre_removed.as_slice(),
+                pre_reparented.as_slice(),
+                &pre_relinks,
+            )
+        {
+            bail!("repair plan changed since the pre-hooks ran, run it again");
         }
-        for fields in &reparented {
-            hooks.run(HookKind::WorkspaceReparent, Phase::Pre, fields)?;
-        }
-        for fields in repair_relink_fields(&project, relinks.relinks()) {
-            hooks.run(HookKind::WorkspaceRelink, Phase::Pre, &fields)?;
-        }
-        (removed, reparented, relinks)
-    };
 
-    let lock = project.lock(&lock_holder(&scope, &cli.command))?;
-    let meta = project.metadata().read()?;
-    let (anchor, relinks, plan) = plan_repair_pass(&project, &meta, out)?;
-    let (removed, reparented) = repair_fields(&project, &plan, &meta);
-    if (removed.as_slice(), reparented.as_slice(), &relinks)
-        != (
-            pre_removed.as_slice(),
-            pre_reparented.as_slice(),
-            &pre_relinks,
-        )
-    {
-        bail!("repair plan changed since the pre-hooks ran, run it again");
-    }
-
-    let relinks = match &anchor {
-        Some(anchor) => apply_relinks(&project, relinks, anchor, &lock)?,
-        None => relinks,
-    };
-
-    if !plan.is_empty() {
-        project.metadata().update(&lock, |meta| {
-            plan.apply(meta);
+        let links = if let Some(anchor) = &anchor {
+            apply_relinks(&project, &mut relinks, anchor, &lock)
+        } else {
             Ok(())
-        })?;
-    }
+        };
+        report.record_links(&relinks, anchor.is_some());
+        if !report.relinked.is_empty() {
+            progress.applied();
+        }
+        links?;
 
-    report_repair(&plan, &relinks, out, false, anchor.is_some());
+        if !plan.is_empty() {
+            project.metadata().update(&lock, |meta| {
+                plan.apply(meta);
+                Ok(())
+            })?;
+            progress.applied();
+        }
+        report.record_metadata(&plan);
+        report_repair(&plan, &relinks, out, false, anchor.is_some());
 
-    drop(lock);
+        drop(lock);
 
-    let pending: Vec<(HookKind, Fields)> = removed
-        .into_iter()
-        .map(|fields| (HookKind::WorkspaceRemove, fields))
-        .chain(
-            reparented
-                .into_iter()
-                .map(|fields| (HookKind::WorkspaceReparent, fields)),
-        )
-        .chain(
-            repair_relink_fields(&project, relinks.relinks())
-                .into_iter()
-                .map(|fields| (HookKind::WorkspaceRelink, fields)),
-        )
-        .collect();
-    run_post_hooks(hooks, &pending)?;
-
-    machine::report_repair_json(&project, &plan, &relinks, out, false, anchor.is_some())?;
-    Ok(())
+        let pending: Vec<_> = removed
+            .into_iter()
+            .map(|fields| (HookKind::WorkspaceRemove, fields))
+            .chain(
+                reparented
+                    .into_iter()
+                    .map(|fields| (HookKind::WorkspaceReparent, fields)),
+            )
+            .chain(
+                repair_relink_fields(&project, relinks.relinks())
+                    .into_iter()
+                    .map(|fields| (HookKind::WorkspaceRelink, fields)),
+            )
+            .collect();
+        progress.post(hooks, &pending, &mut report.hooks)?;
+        Ok(())
+    })();
+    out.operation_result(progress.finish(report, outcome))
 }
 
 /// Plans both halves of a repair pass, the worktree-link rebuilds and the metadata corrections,
@@ -3898,7 +3785,7 @@ fn report_repair(
         ));
     }
     for (name, why) in relinks.unrepairable() {
-        let reason = machine::unrepairable_json(name, why).message;
+        let reason = results::unrepairable_link(name, why).message;
         out.note(&format!("cannot rebuild worktree link: {name} ({reason})"));
     }
     let verb = if dry_run { "will prune" } else { "pruned" };
@@ -3976,12 +3863,12 @@ fn cmd_merge(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cmd_merge_in_context(
+fn cmd_merge_in_context<R: Write, D: Write, M: Write>(
     state: &GlobalState,
     cli: &Cli,
     hooks: &HookRunner,
     settings: ClientSettings,
-    out: &mut output::Stdio,
+    out: &mut output::Channel<R, D, M>,
     ctx: Context,
     source: &str,
     squash: Option<SquashMode>,
@@ -4042,20 +3929,23 @@ fn cmd_merge_in_context(
 
     let no_changes =
         !(staged && staged_dirty || unstaged && unstaged_dirty || untracked && untracked_dirty);
+    let mut report = results::MergeResult {
+        project: project.name(),
+        workspace: dest_ws.name(),
+        source: source_ws.name(),
+        squash: squash.is_some(),
+        staged,
+        unstaged,
+        untracked,
+        commits: Vec::new(),
+        removed: None,
+        merged: false,
+        head: None,
+        hooks: HookReports::default(),
+    };
     if commits.is_empty() && no_changes {
         out.note("nothing to merge");
-        out.success(&machine::MergeJson {
-            project: project.name(),
-            workspace: dest_ws.name(),
-            source: source_ws.name(),
-            squash: squash.is_some(),
-            staged,
-            unstaged,
-            untracked,
-            commits: Vec::new(),
-            removed: None,
-        })?;
-        return Ok(());
+        return out.success(&report);
     }
 
     if settings.interactive {
@@ -4088,16 +3978,25 @@ fn cmd_merge_in_context(
         }
     }
 
-    let destination_stash = if squash.is_some() {
-        dest_wt.stash_destination(&lock)?
-    } else {
-        None
-    };
-    project.metadata().update(&lock, |metadata| {
-        if let Some(entry) = metadata.workspaces.get_mut(dest_ws.name()) {
-            entry.integration = Some(IntegrationState {
+    let mut progress = MutationProgress::default();
+    let mut recovery_saved = false;
+    let outcome: Result<()> = (|| {
+        let destination_stash = if squash.is_some() {
+            dest_wt.stash_destination(&lock)?
+        } else {
+            None
+        };
+        if destination_stash.is_some() {
+            progress.observed();
+        }
+        project.metadata().update(&lock, |metadata| {
+            metadata
+                .workspaces
+                .entry(dest_ws.name().to_string())
+                .or_default()
+                .integration = Some(IntegrationState {
                 original_base,
-                target: squash.as_ref().map(|_| subspace::metadata::ParentEdge {
+                target: squash.as_ref().map(|_| ParentEdge {
                     name: dest_ws.name().to_string(),
                     base: base_head.commit(),
                 }),
@@ -4106,160 +4005,162 @@ fn cmd_merge_in_context(
                     .map_or_else(|| "merge".to_string(), |sha| format!("merge:stash:{sha}")),
                 squash: squash.clone(),
             });
-        }
-        Ok(())
-    })?;
+            Ok(())
+        })?;
+        recovery_saved = true;
 
-    match squash.as_ref() {
-        None => {
-            if !commits.is_empty() {
-                if out.json() {
-                    let run = dest_wt.cherry_pick_commits_captured(&lock, &commits)?;
+        match squash.as_ref() {
+            None => {
+                if !commits.is_empty() {
+                    let pick = if out.json() {
+                        dest_wt
+                            .cherry_pick_commits_captured(&lock, &commits)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|run| {
+                                for line in run.stdout.lines() {
+                                    out.note(line);
+                                }
+                                if !run.status.success() {
+                                    bail!("git exited with status {}", exit_code(&run.status));
+                                }
+                                Ok(())
+                            })
+                    } else {
+                        dest_wt
+                            .cherry_pick_commits(&lock, &commits, settings)
+                            .map_err(anyhow::Error::from)
+                    };
+                    if let Err(error) = pick {
+                        if let Ok(head) = dest_wt.head()
+                            && let Ok(applied) = dest_wt.list_revisions(&base_head, &head)
+                        {
+                            report
+                                .commits
+                                .extend(commits.iter().take(applied.len()).cloned());
+                        }
+                        if dest_wt.operation_in_progress().is_none() {
+                            clear_integration(project, &lock, dest_ws.name())?;
+                            recovery_saved = false;
+                        }
+                        return Err(error);
+                    }
+                    report.commits.clone_from(&commits);
+                    progress.applied();
+                }
+                clear_integration(project, &lock, dest_ws.name())?;
+                recovery_saved = false;
+                if staged || unstaged || untracked {
+                    source_wt.merge_working_tree(&lock, &dest_wt, staged, unstaged, untracked)?;
+                    if staged || unstaged {
+                        dest_wt.unstage_all(&lock)?;
+                    }
+                }
+            }
+            Some(message) => {
+                if !commits.is_empty() {
+                    let run = dest_wt.stage_commits_captured(&lock, &commits)?;
                     for line in run.stdout.lines() {
                         out.note(line);
                     }
                     if !run.status.success() {
                         bail!("git exited with status {}", exit_code(&run.status));
                     }
-                } else {
-                    dest_wt.cherry_pick_commits(&lock, &commits, settings)?;
                 }
-            }
-            if staged || unstaged || untracked {
-                source_wt.merge_working_tree(&lock, &dest_wt, staged, unstaged, untracked)?;
-                if staged || unstaged {
-                    dest_wt.unstage_all(&lock)?;
+                if staged || unstaged || untracked {
+                    source_wt.merge_working_tree(&lock, &dest_wt, staged, unstaged, untracked)?;
+                    let run = dest_wt.stage_all_captured(&lock)?;
+                    if !run.status.success() {
+                        bail!("git exited with status {}", exit_code(&run.status));
+                    }
+                }
+                if dest_wt.status()?.index.is_empty() && commits.is_empty() {
+                    let restored = destination_stash
+                        .as_ref()
+                        .map(|sha| restore_destination_changes(&dest_wt, &lock, sha))
+                        .transpose();
+                    clear_integration(project, &lock, dest_ws.name())?;
+                    restored?;
+                    out.note("nothing to merge");
+                    return Ok(());
+                }
+                let status = match message {
+                    SquashMode::Edit => dest_wt.edit_commit(&lock)?,
+                    SquashMode::Message(message) => {
+                        let run = dest_wt.create_commit_captured(&lock, message)?;
+                        for line in run.stdout.lines() {
+                            out.note(line);
+                        }
+                        run.status
+                    }
+                };
+                if !status.success() {
+                    bail!("git exited with status {}", exit_code(&status));
                 }
             }
         }
-        Some(message) => {
-            if !commits.is_empty() {
-                let run = dest_wt.stage_commits_captured(&lock, &commits)?;
-                for line in run.stdout.lines() {
-                    out.note(line);
-                }
-                if !run.status.success() {
-                    bail!("git exited with status {}", exit_code(&run.status));
-                }
-            }
-            if staged || unstaged || untracked {
-                source_wt.merge_working_tree(&lock, &dest_wt, staged, unstaged, untracked)?;
-                let run = dest_wt.stage_all_captured(&lock)?;
-                if !run.status.success() {
-                    bail!("git exited with status {}", exit_code(&run.status));
-                }
-            }
-            if dest_wt.status()?.index.is_empty() && commits.is_empty() {
-                let restored = destination_stash
-                    .as_ref()
-                    .map(|sha| restore_destination_changes(&dest_wt, &lock, sha))
-                    .transpose();
-                project.metadata().update(&lock, |metadata| {
-                    if let Some(entry) = metadata.workspaces.get_mut(dest_ws.name()) {
-                        entry.integration = None;
-                    }
-                    Ok(())
-                })?;
-                restored?;
-                out.note("nothing to merge");
-                out.success(&machine::MergeJson {
-                    project: project.name(),
-                    workspace: dest_ws.name(),
-                    source: source_ws.name(),
-                    squash: true,
-                    staged,
-                    unstaged,
-                    untracked,
-                    commits: Vec::new(),
-                    removed: None,
-                })?;
-                return Ok(());
-            }
-            let status = match message {
-                SquashMode::Edit => dest_wt.edit_commit(&lock)?,
-                SquashMode::Message(message) => {
-                    let run = dest_wt.create_commit_captured(&lock, message)?;
-                    for line in run.stdout.lines() {
-                        out.note(line);
-                    }
-                    run.status
-                }
-            };
-            if !status.success() {
-                bail!("git exited with status {}", exit_code(&status));
-            }
-        }
-    }
 
-    if let Some(sha) = &destination_stash {
-        let restored = restore_destination_changes(&dest_wt, &lock, sha);
-        if restored.is_err() {
-            project.metadata().update(&lock, |metadata| {
-                if let Some(entry) = metadata.workspaces.get_mut(dest_ws.name()) {
-                    entry.integration = None;
-                }
-                Ok(())
-            })?;
+        report.commits = commits;
+        report.merged = true;
+        progress.applied();
+
+        let restored = destination_stash
+            .as_ref()
+            .map(|sha| restore_destination_changes(&dest_wt, &lock, sha))
+            .transpose();
+        if recovery_saved {
+            clear_integration(project, &lock, dest_ws.name())?;
+            recovery_saved = false;
         }
         restored?;
-    }
 
-    let should_remove = if remove && settings.interactive {
-        confirm(
-            settings,
-            &format!("remove {}? [y/N] ", source_ws.full_name()),
-        )?
-    } else {
-        remove
-    };
-    let mut removed = None;
-    let pending_hooks = if should_remove {
-        // The removal is decided after the merge, so the pre hooks run here, before the removal
-        // and after the merge, rather than before the lock.
-        let meta = project.metadata().read()?;
-        let plan = plan_reparents(std::slice::from_ref(&source_ws), &meta)?;
-        let pending = removal_hooks(&source_ws, &meta, &plan);
-        for (kind, fields) in &pending {
-            hooks.run(*kind, Phase::Pre, fields)?;
-        }
-        if staged || unstaged || untracked {
-            source_wt.discard_working_tree(&lock, staged, unstaged, untracked)?;
-        }
-        removed = Some(remove_merged_source(
-            &lock,
-            project,
-            &source_ws,
-            delete_branch,
-            plan,
-            out,
-        )?);
-        pending
-    } else {
-        Vec::new()
-    };
+        let should_remove = if remove && settings.interactive {
+            confirm(
+                settings,
+                &format!("remove {}? [y/N] ", source_ws.full_name()),
+            )?
+        } else {
+            remove
+        };
+        let pending_hooks = if should_remove {
+            // The removal is decided after the merge, so the pre hooks run here, before the removal
+            // and after the merge, rather than before the lock.
+            let meta = project.metadata().read()?;
+            let plan = plan_reparents(std::slice::from_ref(&source_ws), &meta)?;
+            let pending = removal_hooks(&source_ws, &meta, &plan);
+            progress.pre(hooks, &pending, &mut report.hooks)?;
+            if staged || unstaged || untracked {
+                source_wt.discard_working_tree(&lock, staged, unstaged, untracked)?;
+            }
+            remove_merged_source(
+                &lock,
+                project,
+                &source_ws,
+                delete_branch,
+                plan,
+                &mut report.removed,
+                out,
+            )?;
+            pending
+        } else {
+            Vec::new()
+        };
 
-    project.metadata().update(&lock, |metadata| {
-        if let Some(entry) = metadata.workspaces.get_mut(dest_ws.name()) {
-            entry.integration = None;
-        }
+        drop(lock);
+        progress.post(hooks, &pending_hooks, &mut report.hooks)?;
         Ok(())
-    })?;
-    drop(lock);
-    run_post_hooks(hooks, &pending_hooks)?;
-
-    out.success(&machine::MergeJson {
-        project: project.name(),
-        workspace: dest_ws.name(),
-        source: source_ws.name(),
-        squash: squash.is_some(),
-        staged,
-        unstaged,
-        untracked,
-        commits,
-        removed,
-    })?;
-
-    Ok(())
+    })();
+    if outcome.is_err() {
+        if let Ok(head) = dest_wt.head() {
+            if head.sha() != base_head.sha() {
+                progress.observed();
+            }
+            report.head = Some(head.sha());
+        }
+        if recovery_saved || dest_wt.operation_in_progress().is_some() {
+            progress.observed();
+        }
+    }
+    out.operation_result(progress.finish(report, outcome))
 }
 
 /// Removes the merged source workspace and returns its machine record.
@@ -4269,15 +4170,9 @@ fn remove_merged_source<R: io::Write, D: io::Write, M: io::Write>(
     source_ws: &Workspace,
     delete_branch: bool,
     plan: ReparentPlan,
+    removed: &mut Option<results::MergeSourceRemoval>,
     out: &mut output::Channel<R, D, M>,
-) -> Result<machine::MergeRemovedJson> {
-    let reparented: Vec<machine::OwnedReparentJson> = plan
-        .reparented()
-        .map(|(child, parent)| machine::OwnedReparentJson {
-            workspace: child.to_string(),
-            parent: parent.map(str::to_string),
-        })
-        .collect();
+) -> Result<()> {
     if project.metadata().read()?.default.as_deref() == Some(source_ws.name()) {
         return Err(Error::IsDefaultWorkspace.into());
     }
@@ -4285,6 +4180,13 @@ fn remove_merged_source<R: io::Write, D: io::Write, M: io::Write>(
     let branch = wt.get_branch();
     let path = source_ws.path().display().to_string();
     wt.remove_worktree(lock, false)?;
+    let record = removed.insert(results::MergeSourceRemoval {
+        workspace: source_ws.name().to_string(),
+        path,
+        branch,
+        deleted_branch: None,
+        reparented: Vec::new(),
+    });
     project.metadata().update(lock, |meta| {
         if meta.default.as_deref() == Some(source_ws.name()) {
             return Err(Error::IsDefaultWorkspace);
@@ -4293,24 +4195,24 @@ fn remove_merged_source<R: io::Write, D: io::Write, M: io::Write>(
         meta.workspaces.remove(source_ws.name());
         Ok(())
     })?;
+    record.reparented.extend(
+        plan.reparented()
+            .map(|(child, parent)| results::ParentChange {
+                workspace: child.to_string(),
+                parent: parent.map(str::to_string),
+            }),
+    );
     let source_state = source_ws.state_path();
     if source_state.exists() {
         std::fs::remove_dir_all(&source_state)?;
     }
-    let mut deleted_branch = None;
-    if delete_branch && let Some(branch_name) = branch.clone() {
+    if delete_branch && let Some(branch_name) = record.branch.clone() {
         match project.delete_branch(lock, &branch_name) {
-            Ok(()) => deleted_branch = Some(branch_name),
+            Ok(()) => record.deleted_branch = Some(branch_name),
             Err(e) => out.diagnostic(&format!("git branch delete failed: {}", e)),
         }
     }
-    Ok(machine::MergeRemovedJson {
-        workspace: source_ws.name().to_string(),
-        path,
-        branch,
-        deleted_branch,
-        reparented,
-    })
+    Ok(())
 }
 
 /// Prompts on stderr and reads a yes or no answer from stdin. Returns `false` when the run is not
@@ -4425,70 +4327,115 @@ fn restore_destination_changes(worktree: &Worktree, lock: &ProjectLock, sha: &st
     Ok(())
 }
 
-#[derive(Debug)]
-struct IntegrationRecovery {
-    operation: &'static str,
-    outcome: &'static str,
-}
-
-fn finish_integration_recovery(
-    project: &Project,
-    workspace: &Workspace,
+fn finish_integration_recovery<'a>(
+    project: &'a Project,
+    workspace: &'a Workspace,
     worktree: &Worktree,
     lock: &ProjectLock,
     integration: &IntegrationState,
     continue_integration: bool,
     force: bool,
-) -> Result<IntegrationRecovery> {
-    let stash = integration.mode.strip_prefix("merge:stash:");
-    let (operation, outcome, parent) = if integration.mode == "merge" || stash.is_some() {
-        (
-            "merge",
-            complete_merge_recovery(
-                worktree,
-                lock,
-                integration.squash.as_ref(),
-                integration.target.as_ref().map(|edge| &edge.base),
-                continue_integration,
-                force,
-            )?,
-            None,
-        )
-    } else {
-        let (_interactive, _all) = integration
-            .mode
-            .strip_prefix("rebase:interactive=")
-            .and_then(|mode| mode.split_once(",all="))
-            .map(|(interactive, all)| (interactive == "true", all == "true"))
-            .ok_or_else(|| anyhow::anyhow!("invalid stored rebase mode"))?;
-        let target = integration
-            .target
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("stored rebase has no target"))?;
-        (
-            "rebase",
-            complete_rebase_recovery(worktree, lock, continue_integration, force)?,
-            if continue_integration {
-                Some(Some(target.clone()))
-            } else {
-                Some(integration.original_base.clone())
-            },
-        )
+) -> OperationResult<results::IntegrationRecoveryResult<'a>, anyhow::Error> {
+    let operation = recovery_operation(integration)?;
+    let previous_head = worktree.head().ok().map(|head| head.sha());
+    let previous_operation = worktree.operation_in_progress();
+    let mut report = results::IntegrationRecoveryResult {
+        project: project.name(),
+        workspace: workspace.name(),
+        operation,
+        outcome: "not_completed",
+        head: None,
+        metadata_cleared: false,
+        reparented: None,
+        hooks: HookReports::default(),
     };
-    let restored = stash
-        .map(|sha| restore_destination_changes(worktree, lock, sha))
-        .transpose();
-    project.metadata().update(lock, |metadata| {
-        if let Some(entry) = metadata.workspaces.get_mut(workspace.name()) {
-            if let Some(parent) = parent {
-                entry.parent = parent;
+    let mut progress = MutationProgress::default();
+    let outcome: Result<()> = (|| {
+        let stash = integration.mode.strip_prefix("merge:stash:");
+        let (outcome, parent) = if integration.mode == "merge" || stash.is_some() {
+            (
+                complete_merge_recovery(
+                    worktree,
+                    lock,
+                    integration.squash.as_ref(),
+                    integration.target.as_ref().map(|edge| &edge.base),
+                    continue_integration,
+                    force,
+                )?,
+                None,
+            )
+        } else {
+            let (_interactive, _all) = integration
+                .mode
+                .strip_prefix("rebase:interactive=")
+                .and_then(|mode| mode.split_once(",all="))
+                .map(|(interactive, all)| (interactive == "true", all == "true"))
+                .ok_or_else(|| anyhow::anyhow!("invalid stored rebase mode"))?;
+            let target = integration
+                .target
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("stored rebase has no target"))?;
+            (
+                complete_rebase_recovery(worktree, lock, continue_integration, force)?,
+                if continue_integration {
+                    Some(Some(target.clone()))
+                } else {
+                    Some(integration.original_base.clone())
+                },
+            )
+        };
+        report.outcome = outcome;
+        progress.applied();
+        let restored = stash
+            .map(|sha| restore_destination_changes(worktree, lock, sha))
+            .transpose();
+        let edge_moved = continue_integration
+            && parent
+                .as_ref()
+                .is_some_and(|edge| edge != &integration.original_base);
+        project.metadata().update(lock, |metadata| {
+            if let Some(parent) = &parent {
+                metadata
+                    .workspaces
+                    .entry(workspace.name().to_string())
+                    .or_default()
+                    .parent = parent.clone();
             }
-            entry.integration = None;
+            remove_integration(metadata, workspace.name());
+            Ok(())
+        })?;
+        if edge_moved {
+            report.reparented = Some(results::ParentChange {
+                workspace: workspace.name().to_string(),
+                parent: parent.flatten().map(|edge| edge.name),
+            });
         }
+        report.metadata_cleared = true;
+        restored?;
+        report.head = Some(worktree.head()?.sha());
+        Ok(())
+    })();
+    if outcome.is_err() {
+        report.head = worktree.head().ok().map(|head| head.sha());
+        if report.head != previous_head || worktree.operation_in_progress() != previous_operation {
+            progress.observed();
+        }
+    }
+    progress.finish(report, outcome)
+}
+
+fn clear_integration(project: &Project, lock: &ProjectLock, workspace: &str) -> Result<()> {
+    project.metadata().update(lock, |metadata| {
+        remove_integration(metadata, workspace);
         Ok(())
     })?;
-    restored?;
-    Ok(IntegrationRecovery { operation, outcome })
+    Ok(())
+}
+
+fn remove_integration(metadata: &mut ProjectMeta, workspace: &str) {
+    if let Some(entry) = metadata.workspaces.get_mut(workspace) {
+        entry.integration = None;
+    }
 }
 
 fn recovery_operation(integration: &IntegrationState) -> Result<&'static str> {
@@ -4516,6 +4463,7 @@ fn require_recovery_operation(
 fn cmd_integration_recovery(
     state: &GlobalState,
     cli: &Cli,
+    hooks: &HookRunner,
     out: &mut output::Stdio,
     expected_operation: &str,
     continue_integration: bool,
@@ -4531,26 +4479,28 @@ fn cmd_integration_recovery(
         .workspaces
         .get(ws.name())
         .and_then(|entry| entry.integration.clone());
-    let recovery = if let Some(integration) = integration {
-        require_recovery_operation(&integration, expected_operation)?;
+    let result = if let Some(integration) = &integration {
+        require_recovery_operation(integration, expected_operation)?;
         finish_integration_recovery(
             project,
             ws,
             &wt,
             &lock,
-            &integration,
+            integration,
             continue_integration,
             force,
-        )?
+        )
     } else if force && !continue_integration && wt.operation_in_progress().is_none() {
-        IntegrationRecovery {
-            operation: if expected_operation == "merge" {
-                "merge"
-            } else {
-                "rebase"
-            },
+        Ok(results::IntegrationRecoveryResult {
+            project: project.name(),
+            workspace: ws.name(),
+            operation: expected_operation,
             outcome: "aborted",
-        }
+            head: Some(wt.head()?.sha()),
+            metadata_cleared: false,
+            reparented: None,
+            hooks: HookReports::default(),
+        })
     } else {
         bail!(
             "no stopped {expected_operation} for workspace {}",
@@ -4558,15 +4508,35 @@ fn cmd_integration_recovery(
         );
     };
     drop(lock);
-    let head = ws.worktree()?.head()?.sha();
-    out.success(&machine::IntegrationJson {
-        project: project.name(),
-        workspace: ws.name(),
-        operation: recovery.operation,
-        outcome: recovery.outcome,
-        head,
-    })?;
-    Ok(())
+    let result = result.and_then(|mut report| {
+        let Some(change) = &report.reparented else {
+            return Ok(report);
+        };
+        let previous = integration
+            .as_ref()
+            .and_then(|state| state.original_base.as_ref());
+        let pending = [reparent_hook(ws, change.parent.as_deref(), previous)];
+        let mut progress = MutationProgress::default();
+        progress.applied();
+        let outcome = progress.post(hooks, &pending, &mut report.hooks);
+        progress.finish(report, outcome.map_err(anyhow::Error::from))
+    });
+    out.operation_result(result)
+}
+
+fn reparent_hook(
+    workspace: &Workspace,
+    parent: Option<&str>,
+    previous: Option<&ParentEdge>,
+) -> (HookKind, Fields) {
+    let mut fields = workspace_fields(workspace);
+    if let Some(parent) = parent {
+        fields = fields.parent(parent);
+    }
+    if let Some(edge) = previous {
+        fields = fields.previous(edge.name.clone());
+    }
+    (HookKind::WorkspaceReparent, fields)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4616,104 +4586,112 @@ fn cmd_rebase(
     // before the lock. It runs only when the edge would move, and the post hook runs only when it
     // did.
     let moves_edge = former_edge.as_ref() != Some(&new_edge);
-    let mut fields = workspace_fields(ws).parent(onto_ws.name());
-    if let Some(former_parent) = &former_parent {
-        fields = fields.previous(former_parent.name().to_string());
-    }
-    if moves_edge {
-        hooks.run(HookKind::WorkspaceReparent, Phase::Pre, &fields)?;
-    }
-    project.metadata().update(&lock, |metadata| {
-        if let Some(entry) = metadata.workspaces.get_mut(ws.name()) {
-            entry.integration = Some(IntegrationState {
-                original_base: former_edge.clone(),
-                target: Some(new_edge.clone()),
-                mode: format!("rebase:interactive={interactive},all={all},autosquash={autosquash}"),
-                squash: None,
-            });
-        }
-        Ok(())
-    })?;
-
-    let result = if out.json() && !interactive {
-        let mut sink = |line: &str| out.diagnostic(line);
-        ws.rebase_onto(
-            &lock,
-            &onto_ws,
-            &onto_head,
-            &plan,
-            RebaseIo {
-                interactive,
-                autosquash,
-                quiet: settings.quiet(),
-                on_output: Some(&mut sink),
-            },
-        )
-    } else {
-        ws.rebase_onto(
-            &lock,
-            &onto_ws,
-            &onto_head,
-            &plan,
-            RebaseIo {
-                interactive,
-                autosquash,
-                quiet: settings.quiet(),
-                on_output: None,
-            },
-        )
-    };
-    let mid_rebase = matches!(&result, Ok(RebaseOutcome::StoppedMidRebase))
-        || matches!(
-            wt.operation_in_progress(),
-            Some(InProgressOperation::Rebase { .. })
-        );
-    if mid_rebase {
-        out.diagnostic("after resolving conflicts, run `subspace rebase --continue` (or `subspace rebase --abort`)");
-    }
-    let outcome = match result {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            if !matches!(
-                wt.operation_in_progress(),
-                Some(InProgressOperation::Rebase { .. })
-            ) {
-                project.metadata().update(&lock, |metadata| {
-                    if let Some(entry) = metadata.workspaces.get_mut(ws.name()) {
-                        entry.integration = None;
-                    }
-                    Ok(())
-                })?;
-            }
-            return Err(error.into());
-        }
-    };
-    if outcome == RebaseOutcome::Reanchored {
-        project.metadata().update(&lock, |metadata| {
-            if let Some(entry) = metadata.workspaces.get_mut(ws.name()) {
-                entry.integration = None;
-            }
-            Ok(())
-        })?;
-    }
-    drop(lock);
-    if outcome == RebaseOutcome::Reanchored && moves_edge {
-        hooks.run(HookKind::WorkspaceReparent, Phase::Post, &fields)?;
-    }
-
-    out.success(&machine::RebaseJson {
+    let pending = [reparent_hook(
+        ws,
+        Some(onto_ws.name()),
+        former_edge.as_ref(),
+    )];
+    let mut report = results::RebaseResult {
         project: project.name(),
         workspace: ws.name(),
         base: onto_ws.name(),
         base_head: onto_head.sha(),
         previous_head: head.sha(),
         all,
-        outcome: match outcome {
-            RebaseOutcome::Reanchored => "reanchored",
-            RebaseOutcome::StoppedMidRebase => "stopped_mid_rebase",
-        },
-    })?;
-    Ok(())
+        outcome: "not_applied",
+        head: None,
+        hooks: HookReports::default(),
+    };
+    let mut progress = MutationProgress::default();
+    let outcome: Result<()> = (|| {
+        if moves_edge {
+            progress.pre(hooks, &pending, &mut report.hooks)?;
+        }
+        project.metadata().update(&lock, |metadata| {
+            metadata
+                .workspaces
+                .entry(ws.name().to_string())
+                .or_default()
+                .integration = Some(IntegrationState {
+                original_base: former_edge.clone(),
+                target: Some(new_edge.clone()),
+                mode: format!("rebase:interactive={interactive},all={all},autosquash={autosquash}"),
+                squash: None,
+            });
+            Ok(())
+        })?;
+
+        let result = if out.json() && !interactive {
+            let mut sink = |line: &str| out.diagnostic(line);
+            ws.rebase_onto(
+                &lock,
+                &onto_ws,
+                &onto_head,
+                &plan,
+                RebaseIo {
+                    interactive,
+                    autosquash,
+                    quiet: settings.quiet(),
+                    on_output: Some(&mut sink),
+                },
+            )
+        } else {
+            ws.rebase_onto(
+                &lock,
+                &onto_ws,
+                &onto_head,
+                &plan,
+                RebaseIo {
+                    interactive,
+                    autosquash,
+                    quiet: settings.quiet(),
+                    on_output: None,
+                },
+            )
+        };
+        let mid_rebase = matches!(&result, Ok(RebaseOutcome::StoppedMidRebase))
+            || matches!(
+                wt.operation_in_progress(),
+                Some(InProgressOperation::Rebase { .. })
+            );
+        if mid_rebase {
+            report.outcome = "stopped_mid_rebase";
+            progress.observed();
+            out.diagnostic("after resolving conflicts, run `subspace rebase --continue` (or `subspace rebase --abort`)");
+        }
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if !matches!(
+                    wt.operation_in_progress(),
+                    Some(InProgressOperation::Rebase { .. })
+                ) {
+                    clear_integration(project, &lock, ws.name())?;
+                }
+                return Err(error.into());
+            }
+        };
+        if outcome == RebaseOutcome::Reanchored {
+            report.outcome = "reanchored";
+            progress.applied();
+            clear_integration(project, &lock, ws.name())?;
+        }
+        drop(lock);
+        if outcome == RebaseOutcome::Reanchored && moves_edge {
+            progress.post(hooks, &pending, &mut report.hooks)?;
+        }
+        Ok(())
+    })();
+    if outcome.is_err()
+        && let Ok(actual_head) = wt.head()
+    {
+        let actual_head = actual_head.sha();
+        if actual_head != report.previous_head {
+            progress.observed();
+        }
+        report.head = Some(actual_head);
+    }
+    out.operation_result(progress.finish(report, outcome))
 }
 
 fn cmd_snapshot(
@@ -4748,14 +4726,7 @@ fn cmd_snapshot_create(
     let worktree = workspace.worktree()?;
     // The scoped workspace resolves the ref, so `-w` and a relative ref agree on the commit that
     // the archive holds. A sigil names the HEAD of another workspace.
-    let sha = match git_ref {
-        None => worktree.resolve_ref("HEAD")?,
-        Some(r) if r.starts_with('@') => ctx
-            .resolve_target(state, r, TargetScope::SameProject)?
-            .worktree()?
-            .resolve_ref("HEAD")?,
-        Some(r) => worktree.resolve_ref(r)?,
-    };
+    let sha = resolve_snapshot_ref(state, &ctx, &worktree, git_ref)?;
 
     if !settings.quiet() {
         let status = worktree.status()?;
@@ -4772,18 +4743,38 @@ fn cmd_snapshot_create(
         }
     }
 
-    let snapshot = snapshot::create(workspace, &sha)?;
+    let result = snapshot::create(workspace, &sha)?;
     if out.json() {
-        out.success(&machine::SnapshotJson {
-            workspace: snapshot.workspace(),
-            sha: snapshot.sha(),
-            path: snapshot.path(),
-            bytes: snapshot.size()?,
-        })?;
+        out.success(&result)?;
     } else {
-        println!("{}", snapshot.path().display());
+        println!("{}", result.snapshot.path().display());
     }
     Ok(())
+}
+
+fn resolve_snapshot_ref(
+    state: &GlobalState,
+    ctx: &Context,
+    worktree: &Worktree,
+    git_ref: Option<&str>,
+) -> Result<Sha> {
+    Ok(match git_ref {
+        Some(reference) if reference.starts_with('@') => ctx
+            .resolve_target(state, reference, TargetScope::SameProject)?
+            .worktree()?
+            .resolve_ref("HEAD")?,
+        reference => worktree.resolve_ref(reference.unwrap_or("HEAD"))?,
+    })
+}
+
+fn resolve_snapshot_restore(
+    project: &Project,
+    file: &str,
+    name: Option<&str>,
+) -> Result<(String, Sha)> {
+    let snapshot = snapshot::find(project, file)?;
+    let commit = snapshot.commit(project)?;
+    Ok((name.unwrap_or(snapshot.workspace()).to_string(), commit))
 }
 
 fn cmd_snapshot_list(state: &GlobalState, cli: &Cli, out: &mut output::Stdio) -> Result<()> {
@@ -4791,26 +4782,16 @@ fn cmd_snapshot_list(state: &GlobalState, cli: &Cli, out: &mut output::Stdio) ->
     let snapshots = snapshot::list(ctx.scope.project())?;
 
     if out.json() {
-        let infos = snapshots
-            .iter()
-            .map(|snapshot| {
-                Ok(machine::SnapshotJson {
-                    workspace: snapshot.workspace(),
-                    sha: snapshot.sha(),
-                    path: snapshot.path(),
-                    bytes: snapshot.size()?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        out.success(&infos)?;
+        out.success(&snapshots)?;
     } else {
-        for snapshot in &snapshots {
-            let name = snapshot
+        for record in &snapshots.0 {
+            let name = record
+                .snapshot
                 .path()
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy();
-            println!("{name}  {}", snapshot.size()?);
+            println!("{name}  {}", record.bytes);
         }
     }
     Ok(())
@@ -4825,12 +4806,9 @@ fn cmd_snapshot_restore(
     name: Option<&str>,
 ) -> Result<()> {
     let ctx = resolve_context(state, cli)?;
-    let project = ctx.scope.project();
-    let snapshot = snapshot::find(project, file)?;
-    let commit = snapshot.commit(project)?;
-
+    let (name, commit) = resolve_snapshot_restore(ctx.scope.project(), file, name)?;
     let args = AddArgs {
-        name: name.unwrap_or(snapshot.workspace()).to_string(),
+        name,
         git_ref: Some(commit.sha()),
         branch: None,
         detach: false,
@@ -4858,7 +4836,11 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
     use serde_json::json;
-    use subspace::workspace::{EdgeRelation, Unrepairable, WorkspaceInfo};
+    use subspace::{
+        hook::{HookExecution, HookStatus},
+        operation::{Failure, OperationError},
+        workspace::{EdgeRelation, Unrepairable, WorkspaceInfo},
+    };
 
     #[test]
     fn integration_machine_gate_covers_every_integration_command() {
@@ -4945,7 +4927,7 @@ mod tests {
 
     #[test]
     fn integration_machine_merge_names_its_commits_and_keeps_removal_null() {
-        let value = to_value(&machine::MergeJson {
+        let value = to_value(&results::MergeResult {
             project: "tide",
             workspace: "root",
             source: "work",
@@ -4955,6 +4937,9 @@ mod tests {
             untracked: false,
             commits: vec![Sha::from_hex("0123456789012345678901234567890123456789").unwrap()],
             removed: None,
+            merged: true,
+            head: None,
+            hooks: HookReports::default(),
         });
         assert_eq!(
             value,
@@ -4968,6 +4953,9 @@ mod tests {
                 "untracked": false,
                 "commits": ["0123456789012345678901234567890123456789"],
                 "removed": null,
+                "merged": true,
+                "pre_hooks": [],
+                "post_hooks": [],
             }),
         );
     }
@@ -4976,7 +4964,7 @@ mod tests {
     /// A merge that removes its source reports the removal, its branches, the children it moved,
     /// and the session it killed.
     fn integration_machine_merge_reports_its_removal() {
-        let value = to_value(&machine::MergeJson {
+        let value = to_value(&results::MergeResult {
             project: "tide",
             workspace: "root",
             source: "work",
@@ -4985,16 +4973,19 @@ mod tests {
             unstaged: true,
             untracked: true,
             commits: Vec::new(),
-            removed: Some(machine::MergeRemovedJson {
+            removed: Some(results::MergeSourceRemoval {
                 workspace: "work".to_string(),
                 path: "/p/tide/work".to_string(),
                 branch: Some("work".to_string()),
                 deleted_branch: Some("work".to_string()),
-                reparented: vec![machine::OwnedReparentJson {
+                reparented: vec![results::ParentChange {
                     workspace: "child".to_string(),
                     parent: Some("root".to_string()),
                 }],
             }),
+            merged: true,
+            head: None,
+            hooks: HookReports::default(),
         });
         assert_eq!(value["removed"]["workspace"], "work");
         assert_eq!(value["removed"]["deleted_branch"], "work");
@@ -5004,12 +4995,15 @@ mod tests {
     #[test]
     fn integration_machine_recovery_names_its_operation_and_outcome() {
         assert_eq!(
-            to_value(&machine::IntegrationJson {
+            to_value(&results::IntegrationRecoveryResult {
                 project: "tide",
                 workspace: "work",
                 operation: "merge",
                 outcome: "continued",
-                head: "a".repeat(40),
+                head: Some("a".repeat(40)),
+                metadata_cleared: true,
+                reparented: None,
+                hooks: HookReports::default(),
             }),
             json!({
                 "project": "tide",
@@ -5017,13 +5011,16 @@ mod tests {
                 "operation": "merge",
                 "outcome": "continued",
                 "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "metadata_cleared": true,
+                "pre_hooks": [],
+                "post_hooks": [],
             }),
         );
     }
 
     #[test]
     fn integration_machine_rebase_names_its_outcome() {
-        let value = to_value(&machine::RebaseJson {
+        let value = to_value(&results::RebaseResult {
             project: "tide",
             workspace: "work",
             base: "root",
@@ -5031,6 +5028,8 @@ mod tests {
             previous_head: "b".repeat(40),
             all: false,
             outcome: "reanchored",
+            head: None,
+            hooks: HookReports::default(),
         });
         assert_eq!(
             value,
@@ -5042,6 +5041,8 @@ mod tests {
                 "previous_head": "b".repeat(40),
                 "all": false,
                 "outcome": "reanchored",
+                "pre_hooks": [],
+                "post_hooks": [],
             }),
         );
     }
@@ -5049,7 +5050,7 @@ mod tests {
     #[test]
     /// A stopped replay is a result, not a failure, so it keeps the success shape.
     fn integration_machine_rebase_reports_a_stopped_replay() {
-        let value = to_value(&machine::RebaseJson {
+        let value = to_value(&results::RebaseResult {
             project: "tide",
             workspace: "work",
             base: "root",
@@ -5057,6 +5058,8 @@ mod tests {
             previous_head: "b".repeat(40),
             all: true,
             outcome: "stopped_mid_rebase",
+            head: None,
+            hooks: HookReports::default(),
         });
         assert_eq!(value["outcome"], "stopped_mid_rebase");
         assert_eq!(value["all"], true);
@@ -5065,18 +5068,19 @@ mod tests {
     #[test]
     /// Create and list share one snapshot shape.
     fn integration_machine_snapshot_names_its_archive() {
-        let value = to_value(&machine::SnapshotJson {
-            workspace: "work",
-            sha: &"a".repeat(40),
-            path: Path::new("/p/.subspace/snapshots/work-aaaaaaaa.tar.gz"),
+        let value = to_value(&results::SnapshotResult {
+            snapshot: snapshot::Snapshot::open(Path::new(
+                "/p/.subspace/snapshots/work-aaaaaaaaaaaa.tar.gz",
+            ))
+            .unwrap(),
             bytes: 42,
         });
         assert_eq!(
             value,
             json!({
                 "workspace": "work",
-                "sha": "a".repeat(40),
-                "path": "/p/.subspace/snapshots/work-aaaaaaaa.tar.gz",
+                "sha": "aaaaaaaaaaaa",
+                "path": "/p/.subspace/snapshots/work-aaaaaaaaaaaa.tar.gz",
                 "bytes": 42,
             }),
         );
@@ -5366,11 +5370,13 @@ mod tests {
     #[test]
     fn context_machine_name_and_path_results_are_named_objects() {
         assert_eq!(
-            to_value(&machine::NameJson { name: "child" }),
+            to_value(&results::WorkspaceNameResult {
+                name: "child".to_string()
+            }),
             json!({"name": "child"})
         );
         assert_eq!(
-            to_value(&machine::PathJson {
+            to_value(&results::PathResult {
                 path: "/w/child".to_string(),
                 scope: "workspace",
             }),
@@ -5381,7 +5387,7 @@ mod tests {
     #[test]
     fn context_machine_current_carries_the_project_and_the_bare_name() {
         assert_eq!(
-            to_value(&machine::CurrentJson {
+            to_value(&results::CurrentWorkspaceResult {
                 project: "tide",
                 name: "child",
             }),
@@ -5394,14 +5400,14 @@ mod tests {
         let info = full_info();
         let meta = two_workspace_meta();
         assert_eq!(
-            to_value(&machine::StatusEntryJson {
+            to_value(&results::WorkspaceStatusEntry {
                 name: "child",
-                status: Some(machine::workspace_json(&info, &meta, "child")),
+                status: Some(results::workspace_status(&info, &meta, "child")),
             })["status"]["name"],
             "child",
         );
         assert_eq!(
-            to_value(&machine::StatusEntryJson {
+            to_value(&results::WorkspaceStatusEntry {
                 name: "unreadable",
                 status: None,
             }),
@@ -5412,11 +5418,11 @@ mod tests {
     #[test]
     fn context_machine_list_always_names_the_parent_edge() {
         let entries = vec![
-            machine::ListEntryJson {
+            results::WorkspaceListEntry {
                 name: "root",
                 parent: None,
             },
-            machine::ListEntryJson {
+            results::WorkspaceListEntry {
                 name: "child",
                 parent: Some("root"),
             },
@@ -5437,7 +5443,7 @@ mod tests {
         edges.insert("child".to_string(), "root".to_string());
         let names = ["root", "child"];
 
-        let entries = machine::list_entries_json(&names, &edges);
+        let entries = results::workspace_list(&names, &edges);
         assert_eq!(
             to_value(&entries),
             json!([
@@ -5452,7 +5458,7 @@ mod tests {
         let info = full_info();
         let meta = two_workspace_meta();
         assert_eq!(
-            to_value(&machine::workspace_json(&info, &meta, "child")),
+            to_value(&results::workspace_status(&info, &meta, "child")),
             json!({
                 "name": "child",
                 "branch": "work/child",
@@ -5495,7 +5501,7 @@ mod tests {
             remote: None,
             operation: None,
         };
-        let value = to_value(&machine::workspace_json(
+        let value = to_value(&results::workspace_status(
             &info,
             &ProjectMeta::default(),
             "root",
@@ -5516,7 +5522,8 @@ mod tests {
         info_map.insert("child".to_string(), full_info());
         let mut children_of: HashMap<&str, Vec<&str>> = HashMap::new();
         children_of.insert("root", vec!["zeta", "child"]);
-        let node = machine::tree_node_json("root", &children_of, &info_map, &meta, Some("child"));
+        let node =
+            results::workspace_tree_node("root", &children_of, &info_map, &meta, Some("child"));
         let value = to_value(&node);
         assert_eq!(value["name"], "root");
         assert_eq!(value["current"], false);
@@ -5607,7 +5614,7 @@ mod tests {
             }
         }
 
-        let nodes = machine::tree_nodes_json(&trees, &info_map, &meta, Some("child"));
+        let nodes = results::workspace_tree(&trees, &info_map, &meta, Some("child"));
         let value = to_value(&nodes);
         let roots = value.as_array().unwrap();
         assert_eq!(roots.len(), 1);
@@ -5676,13 +5683,16 @@ mod tests {
     #[test]
     fn workspace_machine_add_names_the_workspace_the_branch_and_the_parent() {
         assert_eq!(
-            to_value(&machine::WorkspaceCreatedJson {
+            to_value(&results::WorkspaceCreationResult {
                 project: "tide",
                 workspace: "work",
                 path: "/p/tide/work".to_string(),
-                branch: Some("work"),
-                parent: Some("root"),
+                branch: Some("work".to_string()),
+                parent: Some("root".to_string()),
                 reparented: Vec::new(),
+                worktree_created: true,
+                metadata_updated: true,
+                hooks: HookReports::default(),
             }),
             json!({
                 "project": "tide",
@@ -5691,6 +5701,10 @@ mod tests {
                 "branch": "work",
                 "parent": "root",
                 "reparented": [],
+                "worktree_created": true,
+                "metadata_updated": true,
+                "pre_hooks": [],
+                "post_hooks": [],
             }),
         );
     }
@@ -5698,13 +5712,16 @@ mod tests {
     #[test]
     /// A detached root workspace has no branch and no parent, and both stay null.
     fn workspace_machine_add_leaves_a_detached_root_null() {
-        let value = to_value(&machine::WorkspaceCreatedJson {
+        let value = to_value(&results::WorkspaceCreationResult {
             project: "tide",
             workspace: "work",
             path: "/p/tide/work".to_string(),
             branch: None,
             parent: None,
             reparented: Vec::new(),
+            worktree_created: true,
+            metadata_updated: false,
+            hooks: HookReports::default(),
         });
         assert_eq!(value["branch"], json!(null));
         assert_eq!(value["parent"], json!(null));
@@ -5713,70 +5730,23 @@ mod tests {
     #[test]
     /// `--parent-of` moves the child onto the new workspace, so the result names that change.
     fn workspace_machine_add_names_the_reparented_child() {
-        let value = to_value(&machine::WorkspaceCreatedJson {
+        let value = to_value(&results::WorkspaceCreationResult {
             project: "tide",
             workspace: "mid",
             path: "/p/tide/mid".to_string(),
-            branch: Some("mid"),
-            parent: Some("root"),
-            reparented: vec![machine::ReparentJson {
-                workspace: "child",
-                parent: Some("mid"),
+            branch: Some("mid".to_string()),
+            parent: Some("root".to_string()),
+            reparented: vec![results::ParentChange {
+                workspace: "child".to_string(),
+                parent: Some("mid".to_string()),
             }],
+            worktree_created: true,
+            metadata_updated: true,
+            hooks: HookReports::default(),
         });
         assert_eq!(
             value["reparented"],
             json!([{"workspace": "child", "parent": "mid"}]),
-        );
-    }
-
-    #[test]
-    fn workspace_machine_remove_reports_one_removed_workspace() {
-        let value = to_value(&machine::WorkspaceRemovedJson {
-            project: "tide",
-            removed: machine::RemovedWorkspaceJson {
-                workspace: "work".to_string(),
-                path: "/p/tide/work".to_string(),
-                branch: Some("work".to_string()),
-                deleted_branch: Some("work".to_string()),
-            },
-            reparented: vec![machine::ReparentJson {
-                workspace: "other",
-                parent: None,
-            }],
-        });
-        assert_eq!(
-            value,
-            json!({
-                "project": "tide",
-                "removed": {
-                    "workspace": "work",
-                    "path": "/p/tide/work",
-                    "branch": "work",
-                    "deleted_branch": "work",
-                },
-                "reparented": [{"workspace": "other", "parent": null}],
-            }),
-        );
-    }
-
-    #[test]
-    fn workspace_machine_rename_names_both_names_and_both_paths() {
-        assert_eq!(
-            to_value(&machine::WorkspaceRenameJson {
-                project: "tide",
-                workspace: "next",
-                previous: "work",
-                path: "/p/tide/next".to_string(),
-                previous_path: "/p/tide/work".to_string(),
-            }),
-            json!({
-                "project": "tide",
-                "workspace": "next",
-                "previous": "work",
-                "path": "/p/tide/next",
-                "previous_path": "/p/tide/work",
-            }),
         );
     }
 
@@ -5803,15 +5773,15 @@ mod tests {
             ),
         ];
         for (why, code) in &cases {
-            let value = to_value(&machine::unrepairable_json("work", why));
+            let value = to_value(&results::unrepairable_link("work", why));
             assert_eq!(value["workspace"], "work");
             assert_eq!(value["reason"], *code);
             assert!(!value["message"].as_str().unwrap().is_empty());
         }
-        let in_use = to_value(&machine::unrepairable_json("work", &cases[3].0));
+        let in_use = to_value(&results::unrepairable_link("work", &cases[3].0));
         assert_eq!(in_use["branch"], "work");
         assert_eq!(in_use["holder"], "/p/tide/other");
-        let no_branch = to_value(&machine::unrepairable_json("work", &cases[1].0));
+        let no_branch = to_value(&results::unrepairable_link("work", &cases[1].0));
         assert_eq!(no_branch["branch"], json!(null));
         assert_eq!(no_branch["holder"], json!(null));
     }
@@ -5819,21 +5789,22 @@ mod tests {
     #[test]
     /// The repair result records the mode, whether the link half ran, and every repair record.
     fn workspace_machine_repair_records_both_modes_and_every_record() {
-        let value = to_value(&machine::RepairJson {
+        let value = to_value(&results::RepairResult {
             project: "tide",
             dry_run: true,
             links_checked: true,
-            relinked: vec![machine::RelinkJson {
-                workspace: "work",
-                branch: "work",
+            relinked: vec![results::RebuiltLink {
+                workspace: "work".to_string(),
+                branch: "work".to_string(),
             }],
-            unrepairable: vec![machine::unrepairable_json("other", &Unrepairable::NoBranch)],
-            pruned: vec!["dead"],
-            reparented: vec![machine::ReparentJson {
-                workspace: "child",
-                parent: Some("root"),
+            unrepairable: vec![results::unrepairable_link("other", &Unrepairable::NoBranch)],
+            pruned: vec!["dead".to_string()],
+            reparented: vec![results::ParentChange {
+                workspace: "child".to_string(),
+                parent: Some("root".to_string()),
             }],
-            cleared_default: Some("dead"),
+            cleared_default: Some("dead".to_string()),
+            hooks: HookReports::default(),
         });
         assert_eq!(value["project"], "tide");
         assert_eq!(value["dry_run"], true);
@@ -5855,7 +5826,7 @@ mod tests {
     /// A clean repair pass that could not open the repository reports empty records and says that
     /// the link half did not run.
     fn workspace_machine_repair_says_when_the_link_half_did_not_run() {
-        let value = to_value(&machine::RepairJson {
+        let value = to_value(&results::RepairResult {
             project: "tide",
             dry_run: false,
             links_checked: false,
@@ -5864,6 +5835,7 @@ mod tests {
             pruned: Vec::new(),
             reparented: Vec::new(),
             cleared_default: None,
+            hooks: HookReports::default(),
         });
         assert_eq!(
             value,
@@ -5876,6 +5848,8 @@ mod tests {
                 "pruned": [],
                 "reparented": [],
                 "cleared_default": null,
+                "pre_hooks": [],
+                "post_hooks": [],
             }),
         );
     }
@@ -5940,18 +5914,18 @@ mod tests {
     #[test]
     fn machine_setting_results_name_the_project_and_the_value() {
         assert_eq!(
-            to_value(&machine::SettingJson {
+            to_value(&results::ProjectSettingResult {
                 project: "tide",
                 setting: "default",
-                value: Some("root"),
+                value: Some("root".to_string()),
             }),
             json!({"project": "tide", "setting": "default", "value": "root"}),
         );
         assert_eq!(
-            to_value(&machine::SettingJson {
+            to_value(&results::ProjectSettingResult {
                 project: "tide",
                 setting: "branch_prefix",
-                value: Some("work/"),
+                value: Some("work/".to_string()),
             }),
             json!({"project": "tide", "setting": "branch_prefix", "value": "work/"}),
         );
@@ -5961,7 +5935,7 @@ mod tests {
     /// An unset prefix, and a removal, both leave the value null.
     fn machine_an_absent_setting_leaves_the_value_null() {
         assert_eq!(
-            to_value(&machine::SettingJson {
+            to_value(&results::ProjectSettingResult {
                 project: "tide",
                 setting: "branch_prefix",
                 value: None,
@@ -6011,8 +5985,7 @@ mod tests {
         ];
         for argv in commands {
             let cli = Cli::parse_from(argv);
-            let action = mutation_action(&cli.command).unwrap();
-            let effect = mutation_effects(&state, &cli, action).unwrap();
+            let effect = to_value(&mutation_effects(&state, &cli).unwrap());
             if matches!(
                 cli.command,
                 Cmd::Project {
@@ -6056,7 +6029,7 @@ mod tests {
     #[test]
     fn project_machine_current_names_the_project_and_the_path() {
         assert_eq!(
-            to_value(&machine::ProjectJson {
+            to_value(&results::CurrentProjectResult {
                 project: "tide",
                 path: "/p/tide".to_string(),
             }),
@@ -6090,15 +6063,17 @@ mod tests {
     /// A plain deregistration deletes nothing, so its removal list is empty.
     fn project_machine_remove_lists_every_deleted_resource() {
         assert_eq!(
-            to_value(&machine::ProjectRemovedJson {
+            to_value(&results::ProjectRemovalResult {
                 project: "tide",
                 path: "/p/tide".to_string(),
                 removed: Vec::new(),
+                deregistered: true,
+                hooks: HookReports::default(),
             }),
-            json!({"project": "tide", "path": "/p/tide", "removed": []}),
+            json!({"project": "tide", "path": "/p/tide", "removed": [], "deregistered": true, "pre_hooks": [], "post_hooks": []}),
         );
         assert_eq!(
-            to_value(&machine::ProjectRemovedJson {
+            to_value(&results::ProjectRemovalResult {
                 project: "tide",
                 path: "/p/tide".to_string(),
                 removed: vec![
@@ -6106,11 +6081,16 @@ mod tests {
                     "/c/tide".to_string(),
                     "/s/tide".to_string(),
                 ],
+                deregistered: true,
+                hooks: HookReports::default(),
             }),
             json!({
                 "project": "tide",
                 "path": "/p/tide",
                 "removed": ["/p/tide", "/c/tide", "/s/tide"],
+                "deregistered": true,
+                "pre_hooks": [],
+                "post_hooks": [],
             }),
         );
     }
@@ -6165,25 +6145,39 @@ mod tests {
     #[test]
     fn project_machine_rename_names_both_names_and_the_directory_move() {
         assert_eq!(
-            to_value(&machine::ProjectRenameJson {
+            to_value(&results::ProjectRenameResult {
                 project: "flow",
                 previous: "tide",
                 path: "/p/flow".to_string(),
                 previous_path: "/p/tide".to_string(),
+                changes: results::RelocationChanges {
+                    relocated: true,
+                    directory_moved: true
+                },
+                hooks: HookReports::default(),
             }),
             json!({
                 "project": "flow",
                 "previous": "tide",
                 "path": "/p/flow",
                 "previous_path": "/p/tide",
+                "relocated": true,
+                "directory_moved": true,
+                "pre_hooks": [],
+                "post_hooks": [],
             }),
         );
         assert_eq!(
-            to_value(&machine::ProjectRenameJson {
+            to_value(&results::ProjectRenameResult {
                 project: "flow",
                 previous: "tide",
                 path: "/p/tide".to_string(),
                 previous_path: "/p/tide".to_string(),
+                changes: results::RelocationChanges {
+                    relocated: true,
+                    directory_moved: false
+                },
+                hooks: HookReports::default(),
             })["previous_path"],
             json!("/p/tide"),
         );
@@ -6192,15 +6186,24 @@ mod tests {
     #[test]
     fn project_machine_move_names_both_directories() {
         assert_eq!(
-            to_value(&machine::ProjectMoveJson {
+            to_value(&results::ProjectMoveResult {
                 project: "tide",
                 path: "/new/tide".to_string(),
                 previous_path: "/old/tide".to_string(),
+                changes: results::RelocationChanges {
+                    relocated: true,
+                    directory_moved: true
+                },
+                hooks: HookReports::default(),
             }),
             json!({
                 "project": "tide",
                 "path": "/new/tide",
                 "previous_path": "/old/tide",
+                "relocated": true,
+                "directory_moved": true,
+                "pre_hooks": [],
+                "post_hooks": [],
             }),
         );
     }
@@ -6208,12 +6211,15 @@ mod tests {
     #[test]
     fn project_machine_creation_names_the_project_and_its_root_workspace() {
         assert_eq!(
-            to_value(&machine::ProjectCreatedJson {
+            to_value(&results::ProjectCreationResult {
                 project: "tide",
                 path: "/p/tide".to_string(),
-                workspace: "main",
+                workspace: Some("main".to_string()),
+                registered: true,
+                cleanup_failed_paths: Vec::new(),
+                hooks: HookReports::default(),
             }),
-            json!({"project": "tide", "path": "/p/tide", "workspace": "main"}),
+            json!({"project": "tide", "path": "/p/tide", "workspace": "main", "registered": true, "pre_hooks": [], "post_hooks": []}),
         );
     }
 
@@ -6259,17 +6265,17 @@ mod tests {
         let hooks: subspace::hook::Hooks = serde_json::from_str(hooks).unwrap();
         HookRunner::with_exec(
             hooks,
-            Box::new(|_command: &str, _env: &[(String, String)]| Err("exit 1".to_string())),
+            Box::new(|_, _| HookExecution {
+                status: HookStatus::Exited { code: 1 },
+                stderr: String::new(),
+            }),
         )
     }
 
     /// Builds a runner over `hooks` whose every command succeeds.
     fn passing_hook_runner(hooks: &str) -> HookRunner {
         let hooks: subspace::hook::Hooks = serde_json::from_str(hooks).unwrap();
-        HookRunner::with_exec(
-            hooks,
-            Box::new(|_command: &str, _env: &[(String, String)]| Ok(())),
-        )
+        HookRunner::with_exec(hooks, Box::new(|_, _| HookExecution::success()))
     }
 
     /// A JSON channel over three buffers.
@@ -6281,16 +6287,6 @@ mod tests {
             true,
             subspace::client::Verbosity::Normal,
         )
-    }
-
-    /// Closes `channel` the way `main` closes a failed command, and returns its one document.
-    fn failed_document(
-        mut channel: output::Channel<Vec<u8>, Vec<u8>, Vec<u8>>,
-        error: anyhow::Error,
-    ) -> serde_json::Value {
-        channel.failure("failed", &format!("{error:#}"));
-        assert_eq!(channel.finish(), 1);
-        one_document(channel)
     }
 
     #[test]
@@ -6305,7 +6301,7 @@ mod tests {
         let state = registry.read().unwrap();
         let hooks = failing_hook_runner(r#"{"project_remove_post":"false"}"#);
         let mut channel = json_channel();
-        let error = cmd_project_remove(
+        cmd_project_remove(
             &state,
             &registry,
             &hooks,
@@ -6318,9 +6314,15 @@ mod tests {
             "tide",
             false,
         )
-        .unwrap_err();
-        let value = failed_document(channel, error);
-        assert_eq!(value["error"]["code"], "failed");
+        .unwrap();
+        assert_eq!(channel.finish(), 1);
+        let value = one_document(channel);
+        assert_eq!(value["error"]["code"], "post_hook_failed");
+        let result = &value["error"]["details"]["result"];
+        assert_eq!(result["deregistered"], true);
+        assert_eq!(result["removed"], json!([]));
+        assert_eq!(result["post_hooks"][0]["event"], "project_remove_post");
+        assert!(registry.read().unwrap().get("tide").is_none());
         assert!(
             value["error"]["message"]
                 .as_str()
@@ -6565,7 +6567,7 @@ mod tests {
     fn range_machine_result_carries_the_range_the_arguments_and_the_stdout() {
         let args = vec!["--color=never".to_string(), "--stat".to_string()];
         assert_eq!(
-            to_value(&machine::GitPassthroughJson {
+            to_value(&results::GitQueryResult {
                 command: "diff",
                 range: Some("root...child"),
                 args: &args,
@@ -6584,7 +6586,7 @@ mod tests {
     fn range_machine_result_leaves_an_absent_range_null() {
         let args: Vec<String> = Vec::new();
         assert_eq!(
-            to_value(&machine::GitPassthroughJson {
+            to_value(&results::GitQueryResult {
                 command: "log",
                 range: None,
                 args: &args,
@@ -7004,6 +7006,7 @@ mod tests {
                 force: false,
             },
         };
+        let mut out = json_channel();
         cmd_merge_in_context(
             &fixture.state,
             &cli,
@@ -7013,7 +7016,7 @@ mod tests {
                 interactive: false,
                 verbosity: Verbosity::Normal,
             },
-            &mut output::Stdio::stdio(true, Verbosity::Normal),
+            &mut out,
             Context::for_workspace(Workspace::new(fixture.project.clone(), "root".to_string())),
             "child",
             squash,
@@ -7023,7 +7026,12 @@ mod tests {
             untracked,
             remove,
             false,
-        )
+        )?;
+        if out.finish() != 0 {
+            let document = one_document(out);
+            bail!("{}", document["error"]["message"].as_str().unwrap());
+        }
+        Ok(())
     }
 
     fn inspection_document(fixture: &InspectionFixture, command: Cmd) -> serde_json::Value {
@@ -8608,8 +8616,16 @@ mod tests {
                 "--force",
             ]);
             let mut out = output::Stdio::stdio(true, Verbosity::Normal);
-            cmd_integration_recovery(&fixture.state, &cli, &mut out, operation, false, true)
-                .unwrap();
+            cmd_integration_recovery(
+                &fixture.state,
+                &cli,
+                &HookRunner::new(Default::default(), HookStdout::Diagnostic),
+                &mut out,
+                operation,
+                false,
+                true,
+            )
+            .unwrap();
         }
         assert_eq!(git_head(&fixture.root), original_head);
     }
@@ -8707,7 +8723,7 @@ mod tests {
 
     #[test]
     fn machine_capabilities_report_the_action_contract() {
-        let value = machine_capabilities();
+        let value = to_value(&machine_capabilities());
         assert_eq!(value["protocol"], "subspace-json");
         assert_eq!(value["version"], 2);
         let features = value["features"].as_array().unwrap();
@@ -9347,7 +9363,7 @@ mod tests {
         delete_branch: bool,
         force: bool,
     ) -> std::result::Result<(), RemovalError<std::convert::Infallible>> {
-        let RemovalOutcome::Removed(report) = remove_workspace(
+        let RemovalOutcome::Removed(_) = remove_workspace(
             target,
             RemovalOptions {
                 force,
@@ -9361,7 +9377,6 @@ mod tests {
         else {
             panic!("removal was declined");
         };
-        assert!(report.completion_error.is_none(), "{report:?}");
         Ok(())
     }
 
@@ -9391,7 +9406,13 @@ mod tests {
         let changed = fixture.child.path().join("deps/example/untracked.txt");
         std::fs::write(&changed, "keep").unwrap();
         let result = attempt_removal(&fixture.child, false, false);
-        assert!(matches!(result, Err(RemovalError::Worktree(_))));
+        assert!(matches!(
+            result,
+            Err(RemovalError::Operation(OperationError {
+                failure: Failure::Operation(Error::RemoveWorktree { .. }),
+                result: None,
+            }))
+        ));
         assert!(changed.exists());
         assert!(
             fixture
@@ -9438,7 +9459,13 @@ mod tests {
         let fixture = removal_fixture();
         std::fs::write(fixture.child.path().join("untracked.txt"), "keep").unwrap();
         let result = attempt_removal(&fixture.child, true, false);
-        assert!(matches!(result, Err(RemovalError::Worktree(_))));
+        assert!(matches!(
+            result,
+            Err(RemovalError::Operation(OperationError {
+                failure: Failure::Operation(Error::RemoveWorktree { .. }),
+                result: None,
+            }))
+        ));
         assert!(fixture.child.path().join("untracked.txt").exists());
         assert!(
             fixture
@@ -9483,7 +9510,13 @@ mod tests {
         );
         let result = attempt_removal(&fixture.child, false, false);
 
-        assert!(matches!(result, Err(RemovalError::Worktree(_))));
+        assert!(matches!(
+            result,
+            Err(RemovalError::Operation(OperationError {
+                failure: Failure::Operation(Error::RemoveWorktree { .. }),
+                result: None,
+            }))
+        ));
         let metadata = fixture.project.metadata().read().unwrap();
         assert!(metadata.workspaces.contains_key("child"));
         assert!(fixture.child.path().exists());
@@ -9527,13 +9560,16 @@ mod tests {
                     .expect("hooks run without the removal lock");
                 recorded.borrow_mut().push(command.to_string());
                 if command == "post-remove parent" {
-                    Err("failed test hook".to_string())
+                    HookExecution {
+                        status: HookStatus::Exited { code: 1 },
+                        stderr: "failed test hook".to_string(),
+                    }
                 } else {
-                    Ok(())
+                    HookExecution::success()
                 }
             }),
         );
-        let RemovalOutcome::Removed(removal) = remove_workspace(
+        let error = remove_workspace(
             &fixture.parent,
             RemovalOptions {
                 force: false,
@@ -9549,13 +9585,18 @@ mod tests {
             },
             |warning| panic!("unexpected warning: {warning:?}"),
         )
-        .unwrap() else {
-            panic!("removal was declined");
-        };
-
-        assert_eq!(removal.removed.workspace, fixture.parent.name());
+        .unwrap_err();
+        let RemovalError::Operation(error) = error;
         assert!(
-            matches!(removal.completion_error, Some(Error::HooksFailed { events }) if events.len() == 1)
+            matches!(error.failure, Failure::PostHook(Error::HooksFailed { events }) if events.len() == 1)
+        );
+        let removal = error.result.unwrap();
+        assert_eq!(removal.removed.unwrap().workspace, fixture.parent.name());
+        assert!(removal.state_removed);
+        assert_eq!(removal.hooks.post_hooks.len(), 2);
+        assert_eq!(
+            removal.hooks.post_hooks[0].execution.stderr,
+            "failed test hook"
         );
         let metadata = fixture.project.metadata().read().unwrap();
         assert!(!metadata.workspaces.contains_key("parent"));
@@ -9620,7 +9661,10 @@ mod tests {
             if accepted {
                 assert!(matches!(
                     result,
-                    Err(RemovalError::Preparation(Error::IsDefaultWorkspace))
+                    Err(RemovalError::Operation(OperationError {
+                        failure: Failure::Operation(Error::IsDefaultWorkspace),
+                        result: None,
+                    }))
                 ));
             } else {
                 assert!(matches!(result, Ok(RemovalOutcome::Declined)));
@@ -9645,7 +9689,7 @@ mod tests {
                         Ok(())
                     })
                     .unwrap();
-                Ok(())
+                HookExecution::success()
             }),
         );
         let result = remove_workspace(
@@ -9659,10 +9703,12 @@ mod tests {
             |_| Ok::<_, std::convert::Infallible>(true),
             |warning| panic!("unexpected warning: {warning:?}"),
         );
+        let RemovalError::Operation(error) = result.unwrap_err();
         assert!(matches!(
-            result,
-            Err(RemovalError::Preparation(Error::RemovalPlanChanged))
+            error.failure,
+            Failure::Operation(Error::RemovalPlanChanged)
         ));
+        assert_eq!(error.result.unwrap().hooks.pre_hooks.len(), 1);
         assert!(fixture.parent.path().exists());
         assert!(fixture.child.path().exists());
     }
@@ -9698,12 +9744,9 @@ mod tests {
         };
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].workspace.name(), fixture.child.name());
-        assert!(report.completion_error.is_none());
-        assert_eq!(
-            report.removed.branch.as_deref(),
-            Some(warnings[0].branch.as_str())
-        );
-        assert!(report.removed.deleted_branch.is_none());
+        let removed = report.removed.unwrap();
+        assert_eq!(removed.branch.as_deref(), Some(warnings[0].branch.as_str()));
+        assert!(removed.deleted_branch.is_none());
         assert!(
             fixture
                 .project
@@ -9724,7 +9767,7 @@ mod tests {
             serde_json::from_str(r#"{"workspace_remove_post":"unexpected"}"#).unwrap(),
             Box::new(|_, _| panic!("cleanup failure reached post hook")),
         );
-        let RemovalOutcome::Removed(report) = remove_workspace(
+        let error = remove_workspace(
             &fixture.child,
             RemovalOptions {
                 force: false,
@@ -9735,11 +9778,14 @@ mod tests {
             |_| Ok::<_, std::convert::Infallible>(true),
             |warning| panic!("unexpected warning: {warning:?}"),
         )
-        .unwrap() else {
-            panic!("removal was declined")
-        };
-        assert!(matches!(report.completion_error, Some(Error::Io(_))));
-        assert_eq!(report.removed.workspace, fixture.child.name());
+        .unwrap_err();
+        let RemovalError::Operation(error) = error;
+        assert!(matches!(error.failure, Failure::Cleanup(Error::Io(_))));
+        let report = error.result.unwrap();
+        assert_eq!(report.removed.unwrap().workspace, fixture.child.name());
+        assert!(report.metadata_updated);
+        assert!(!report.state_removed);
+        assert!(report.hooks.post_hooks.is_empty());
         assert!(!fixture.child.path().exists());
         assert!(fixture.parent.path().exists());
     }
@@ -9785,8 +9831,10 @@ mod tests {
             .unwrap() else {
                 panic!("removal was declined")
             };
-            assert!(report.completion_error.is_none(), "{report:?}");
-            assert_eq!(report.removed.deleted_branch.as_deref(), Some(child.name()));
+            assert_eq!(
+                report.removed.unwrap().deleted_branch.as_deref(),
+                Some(child.name())
+            );
             return;
         }
 
@@ -9834,6 +9882,7 @@ mod tests {
                 &fixture.parent,
                 false,
                 plan,
+                &mut None,
                 &mut out
             )
             .is_err()
@@ -9859,16 +9908,18 @@ mod tests {
         let plan = plan_reparents(std::slice::from_ref(&fixture.parent), &meta).unwrap();
         let mut out = test_channel();
 
-        let record = remove_merged_source(
+        let mut removed = None;
+        remove_merged_source(
             &lock,
             &fixture.project,
             &fixture.parent,
             false,
             plan,
+            &mut removed,
             &mut out,
         )
         .unwrap();
-        assert_eq!(record.workspace, "parent");
+        assert_eq!(removed.unwrap().workspace, "parent");
         drop(lock);
 
         assert!(!fixture.parent.state_path().exists());

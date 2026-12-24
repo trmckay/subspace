@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
+
 use crate::{
     error::{Error, Result},
+    operation::results::{SnapshotList, SnapshotResult},
     project::Project,
     revision::{Revision, Sha},
     workspace::Workspace,
@@ -21,7 +24,7 @@ const SHA_LEN: usize = 12;
 ///
 /// The name is the whole record. There is no metadata file and no packed objects, so a snapshot
 /// restores only where its commit is already in the project's repository.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Snapshot {
     /// The workspace the snapshot was taken from.
     workspace: String,
@@ -112,7 +115,7 @@ impl Snapshot {
 /// The archive holds the commit's tree and nothing else: no staged changes, no working-tree
 /// changes, and no untracked files. It is written to a temporary name and moved into place, so a
 /// failed run leaves no snapshot behind.
-pub fn create(workspace: &Workspace, sha: &Sha) -> Result<Snapshot> {
+pub fn create(workspace: &Workspace, sha: &Sha) -> Result<SnapshotResult> {
     let worktree = workspace.worktree()?;
     let directory = workspace.project().snapshots_path();
     let hex = sha.sha();
@@ -130,24 +133,24 @@ pub fn create(workspace: &Workspace, sha: &Sha) -> Result<Snapshot> {
     partial.push(".part");
     let partial = PathBuf::from(partial);
 
-    match worktree.archive(sha, &snapshot.prefix(), &partial) {
-        Ok(()) => {
-            std::fs::rename(&partial, &snapshot.path)?;
-            Ok(snapshot)
-        }
-        Err(error) => {
-            let _ = std::fs::remove_file(&partial);
-            Err(error)
-        }
+    let archive = (|| {
+        worktree.archive(sha, &snapshot.prefix(), &partial)?;
+        let bytes = std::fs::metadata(&partial)?.len();
+        std::fs::rename(&partial, &snapshot.path)?;
+        Ok(SnapshotResult { snapshot, bytes })
+    })();
+    if archive.is_err() {
+        let _ = std::fs::remove_file(&partial);
     }
+    archive
 }
 
 /// The project's snapshots, sorted by file name. An absent snapshots directory is an empty list,
 /// and a file that does not parse as a snapshot is skipped.
-pub fn list(project: &Project) -> Result<Vec<Snapshot>> {
+pub fn list(project: &Project) -> Result<SnapshotList> {
     let directory = project.snapshots_path();
     if !directory.is_dir() {
-        return Ok(Vec::new());
+        return Ok(SnapshotList(Vec::new()));
     }
     let mut names: Vec<PathBuf> = std::fs::read_dir(&directory)?
         .filter_map(|entry| entry.ok())
@@ -155,10 +158,17 @@ pub fn list(project: &Project) -> Result<Vec<Snapshot>> {
         .map(|entry| entry.path())
         .collect();
     names.sort();
-    Ok(names
+    let snapshots = names
         .iter()
         .filter_map(|path| Snapshot::open(path).ok())
-        .collect())
+        .map(|snapshot| {
+            Ok(SnapshotResult {
+                bytes: snapshot.size()?,
+                snapshot,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(SnapshotList(snapshots))
 }
 
 /// Resolves `file` to a snapshot: a path as given, or a bare file name in `project`'s snapshots
@@ -245,7 +255,7 @@ mod tests {
         let (workspace, head) = workspace_at_head(&project, "main");
         std::fs::write(project.worktrees_path().join("main/loose.txt"), "b\n").unwrap();
 
-        let snapshot = create(&workspace, &head).unwrap();
+        let snapshot = create(&workspace, &head).unwrap().snapshot;
 
         assert_eq!(snapshot.workspace(), "main");
         assert_eq!(snapshot.sha(), &head.sha()[..SHA_LEN]);
@@ -270,7 +280,7 @@ mod tests {
         let main = project.worktrees_path().join("main");
         commit(&main, "b\n", "second");
 
-        let snapshot = create(&workspace, &first).unwrap();
+        let snapshot = create(&workspace, &first).unwrap().snapshot;
 
         assert_eq!(snapshot.sha(), &first.sha()[..SHA_LEN]);
         assert_eq!(archived_file(&snapshot), "a\n");
@@ -284,7 +294,7 @@ mod tests {
         let (other, other_head) = workspace_at_head(&project, "other");
         assert_ne!(other_head, main_head, "the workspaces must disagree");
 
-        let snapshot = create(&other, &other_head).unwrap();
+        let snapshot = create(&other, &other_head).unwrap().snapshot;
 
         assert_eq!(snapshot.workspace(), "other");
         assert_eq!(snapshot.sha(), &other_head.sha()[..SHA_LEN]);
@@ -302,7 +312,7 @@ mod tests {
         let (_, main_head) = workspace_at_head(&project, "main");
         let (other, _) = workspace_at_head(&project, "other");
 
-        let snapshot = create(&other, &main_head).unwrap();
+        let snapshot = create(&other, &main_head).unwrap().snapshot;
 
         assert_eq!(snapshot.sha(), &main_head.sha()[..SHA_LEN]);
         assert_eq!(
@@ -318,7 +328,7 @@ mod tests {
         let project = seed_project(temp.path(), "demo");
         let (workspace, head) = workspace_at_head(&project, "main");
 
-        let first = create(&workspace, &head).unwrap();
+        let first = create(&workspace, &head).unwrap().snapshot;
         let second = create(&workspace, &head);
 
         assert!(matches!(second, Err(Error::SnapshotExists(_))));
@@ -362,13 +372,13 @@ mod tests {
         create(&workspace, &head).unwrap();
         commit(&main, "b\n", "second");
         let advanced = workspace.worktree().unwrap().resolve_ref("HEAD").unwrap();
-        let second = create(&workspace, &advanced).unwrap();
+        let second = create(&workspace, &advanced).unwrap().snapshot;
         std::fs::write(project.snapshots_path().join("notes.txt"), "x").unwrap();
 
-        let snapshots = list(&project).unwrap();
+        let snapshots = list(&project).unwrap().0;
 
         assert_eq!(snapshots.len(), 2);
-        assert!(snapshots.iter().any(|s| s.sha() == second.sha()));
+        assert!(snapshots.iter().any(|s| s.snapshot.sha() == second.sha()));
         assert!(second.size().unwrap() > 0);
     }
 
@@ -377,7 +387,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let project = seed_project(temp.path(), "demo");
 
-        assert!(list(&project).unwrap().is_empty());
+        assert!(list(&project).unwrap().0.is_empty());
     }
 
     #[test]
@@ -385,7 +395,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let project = seed_project(temp.path(), "demo");
         let (workspace, head) = workspace_at_head(&project, "main");
-        let snapshot = create(&workspace, &head).unwrap();
+        let snapshot = create(&workspace, &head).unwrap().snapshot;
 
         assert_eq!(snapshot.commit(&project).unwrap(), head);
     }
@@ -395,7 +405,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let project = seed_project(temp.path(), "demo");
         let (other, head) = workspace_at_head(&project, "other");
-        let snapshot = create(&other, &head).unwrap();
+        let snapshot = create(&other, &head).unwrap().snapshot;
         let name = snapshot.path().file_name().unwrap().to_str().unwrap();
 
         // The steps a restore takes before it hands off to `add`: find the file, then resolve the
@@ -423,7 +433,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let project = seed_project(temp.path(), "demo");
         let (workspace, head) = workspace_at_head(&project, "main");
-        let snapshot = create(&workspace, &head).unwrap();
+        let snapshot = create(&workspace, &head).unwrap().snapshot;
         let name = snapshot.path().file_name().unwrap().to_str().unwrap();
 
         assert_eq!(

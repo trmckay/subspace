@@ -6,13 +6,16 @@ use std::{
     rc::Rc,
 };
 
+use serde::Serialize;
+
 use crate::{
     error::{Error, Result},
     git::GitStatus,
     github::Gh,
-    hook::{HookRunner, Kind, Phase, workspace_fields},
+    hook::{HookReports, HookRunner, Kind, workspace_fields},
     metadata::{ParentEdge, ProjectMeta, WorkspaceMeta},
     name::is_valid_name,
+    operation::{Failure, OperationError, OperationResult},
     project::{Project, ProjectLock},
     revision::{Head, Revision, Sha},
     tree::{self, Tree},
@@ -152,13 +155,37 @@ fn classify_parent_status(
     Ok(ParentStatus::Rewritten { dropped })
 }
 
-/// A completed workspace rename, even when the post hook fails.
-#[derive(Debug)]
-pub struct RenameOutcome {
-    /// The workspace under its new name.
-    pub workspace: Workspace,
-    /// The post hook result. A failure does not undo the rename.
-    pub post_hook: Result<()>,
+/// The identities, changes, and hooks of a workspace rename.
+#[derive(Debug, Serialize)]
+pub struct RenameResult {
+    /// The project name.
+    pub project: String,
+    /// The new workspace name.
+    pub workspace: String,
+    /// The old workspace name.
+    pub previous: String,
+    /// The new worktree path.
+    pub path: String,
+    /// The old worktree path.
+    pub previous_path: String,
+    /// The steps that completed, even when the rename stopped partway through.
+    pub changes: RenameChanges,
+    /// The pre- and post-hooks the rename attempted.
+    #[serde(flatten)]
+    pub hooks: HookReports,
+}
+
+/// Which rename steps completed.
+#[derive(Debug, Default, Serialize)]
+pub struct RenameChanges {
+    /// The worktree directory moved to its new path.
+    pub worktree_moved: bool,
+    /// Git repaired the worktree link after the move.
+    pub worktree_repaired: bool,
+    /// Project metadata was written with the new workspace name.
+    pub metadata_updated: bool,
+    /// An existing workspace state directory moved to its new path.
+    pub state_moved: bool,
 }
 
 /// Validates a workspace name. Fails with [`Error::InvalidName`] unless the name starts with an
@@ -242,14 +269,14 @@ impl Workspace {
     /// Runs the pre hook before locking the project, then checks the destination again under the
     /// lock. After the changes complete and the lock drops, calls `on_renamed` and runs the post
     /// hook. Both hooks receive the same old and new identities.
-    /// An outer error means the rename did not complete, but an I/O error may leave partial changes.
+    /// A failure preserves the hook reports and facts about changes that already landed.
     pub fn rename(
         &self,
         new_name: &str,
         hooks: &HookRunner,
         lock_holder: &str,
-        on_renamed: impl FnOnce(&Workspace),
-    ) -> Result<RenameOutcome> {
+        on_renamed: impl FnOnce(&RenameResult),
+    ) -> OperationResult<RenameResult> {
         validate_name(self.name())?;
         validate_name(new_name)?;
 
@@ -269,31 +296,65 @@ impl Workspace {
         ensure_target_free()?;
 
         // Both phases run the same fields, built from the tree as it stands before the change.
-        let fields = workspace_fields(&workspace)
-            .previous(self.name())
-            .previous_path(self.path().to_string_lossy());
-        hooks.run(Kind::WorkspaceRename, Phase::Pre, &fields)?;
+        let old_path = self.path();
+        let new_path = workspace.path();
+        let pending = [(
+            Kind::WorkspaceRename,
+            workspace_fields(&workspace)
+                .previous(self.name())
+                .previous_path(old_path.to_string_lossy()),
+        )];
+        let mut report = RenameResult {
+            project: project.name().to_string(),
+            workspace: new_name.to_string(),
+            previous: self.name().to_string(),
+            path: new_path.display().to_string(),
+            previous_path: old_path.display().to_string(),
+            changes: RenameChanges::default(),
+            hooks: HookReports::default(),
+        };
+        let run = || {
+            report
+                .hooks
+                .run_pre(hooks, &pending)
+                .map_err(Failure::PreHook)?;
 
-        let lock = project.lock(lock_holder)?;
-        ensure_target_free()?;
-        std::fs::rename(self.path(), workspace.path())?;
-        workspace.worktree()?.repair(&lock)?;
-        project.metadata().update(&lock, |meta| {
-            meta.rename_workspace(self.name(), new_name);
-            Ok(())
-        })?;
-        let old_state = self.state_path();
-        if old_state.exists() {
-            std::fs::rename(old_state, workspace.state_path())?;
+            let lock = project.lock(lock_holder)?;
+            ensure_target_free()?;
+            std::fs::rename(old_path, new_path).map_err(Error::from)?;
+            report.changes.worktree_moved = true;
+
+            let mut cleanup = || -> Result<()> {
+                workspace.worktree()?.repair(&lock)?;
+                report.changes.worktree_repaired = true;
+                project.metadata().update(&lock, |meta| {
+                    meta.rename_workspace(self.name(), new_name);
+                    Ok(())
+                })?;
+                report.changes.metadata_updated = true;
+                let old_state = self.state_path();
+                if old_state.exists() {
+                    std::fs::rename(old_state, workspace.state_path())?;
+                    report.changes.state_moved = true;
+                }
+                Ok(())
+            };
+            cleanup().map_err(Failure::Cleanup)?;
+            drop(lock);
+
+            on_renamed(&report);
+            report
+                .hooks
+                .run_post(hooks, &pending)
+                .map_err(Failure::PostHook)
+        };
+        match run() {
+            Ok(()) => Ok(report),
+            Err(failure) => {
+                let has_result = report.changes.worktree_moved || !report.hooks.is_empty();
+                Err(OperationError::new(failure, has_result.then_some(report)))
+            }
         }
-        drop(lock);
-
-        on_renamed(&workspace);
-        let post_hook = hooks.run(Kind::WorkspaceRename, Phase::Post, &fields);
-        Ok(RenameOutcome {
-            workspace,
-            post_hook,
-        })
     }
 
     /// The pull request number of the branch that this workspace has checked out. It is `None` when
@@ -1029,26 +1090,23 @@ pub fn plan_relinks(
 /// repair step needs.
 ///
 /// A rebuild that fails moves its workspace onto the unrepairable list, and the pass continues.
-/// Returns the plan as it applied it, with both lists in workspace order.
+/// Updates the plan with the links rebuilt and the failures found, even if a later repair step fails.
 pub fn apply_relinks(
     project: &Project,
-    plan: RelinkPlan,
+    plan: &mut RelinkPlan,
     anchor: &Worktree,
     lock: &ProjectLock,
-) -> Result<RelinkPlan> {
-    let mut applied = RelinkPlan {
-        relinks: Vec::new(),
-        unrepairable: plan.unrepairable,
-    };
-    for relink in plan.relinks {
+) -> Result<()> {
+    for relink in std::mem::take(&mut plan.relinks) {
         let path = project.worktrees_path().join(&relink.workspace);
         match anchor.relink_worktree(lock, &path, &relink.branch) {
-            Ok(()) => applied.relinks.push(relink),
-            Err(e) => applied
+            Ok(()) => plan.relinks.push(relink),
+            Err(e) => plan
                 .unrepairable
                 .push((relink.workspace, Unrepairable::RebuildFailed(e.to_string()))),
         }
     }
+    plan.unrepairable.sort_by(|a, b| a.0.cmp(&b.0));
     let paths: Vec<PathBuf> = project
         .workspaces()?
         .iter()
@@ -1059,9 +1117,7 @@ pub fn apply_relinks(
         .map(|ws| ws.path())
         .collect();
     anchor.repair_paths(lock, &paths)?;
-    anchor.prune_worktrees(lock)?;
-    applied.unrepairable.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(applied)
+    anchor.prune_worktrees(lock)
 }
 
 /// Plans the repairs to the workspace metadata of `project` against the worktrees on disk. It drops
@@ -1413,6 +1469,7 @@ impl Tree for WorkspaceTree {
 mod tests {
     use super::*;
     use crate::git::GitFileStatus;
+    use crate::hook::{HookExecution, HookStatus, Phase};
     use crate::metadata::WorkspaceMeta;
     use crate::test_support::{commit, git, rev};
     use std::path::Path;
@@ -1544,7 +1601,7 @@ mod tests {
                         assert!(old.path().is_dir());
                         assert!(old.state_path().join("note").is_file());
                         assert!(!new.path().exists());
-                        Ok(())
+                        HookExecution::success()
                     }
                     "workspace_rename_post" => {
                         observed.borrow_mut().push(Phase::Post);
@@ -1555,20 +1612,27 @@ mod tests {
                             std::fs::read_to_string(new.state_path().join("note")).unwrap(),
                             "keep me"
                         );
-                        Err("post failed".to_string())
+                        HookExecution {
+                            status: HookStatus::Exited { code: 1 },
+                            stderr: "post failed".to_string(),
+                        }
                     }
                     _ => panic!("unexpected rename hook command: {command}"),
                 }
             }),
         );
 
-        let renamed = child.rename(next.name(), &hooks, "test", |_| {}).unwrap();
+        let error = child
+            .rename(next.name(), &hooks, "test", |_| {})
+            .unwrap_err();
+        assert!(matches!(error.failure, Failure::PostHook(_)));
+        let renamed = error.result.unwrap();
 
         assert_eq!(*phases.borrow(), [Phase::Pre, Phase::Post]);
-        assert_eq!(renamed.workspace, next);
-        assert!(
-            matches!(renamed.post_hook, Err(Error::HookFailed { event, .. }) if event == "workspace_rename_post")
-        );
+        assert_eq!(renamed.workspace, next.name());
+        assert_eq!(renamed.path, next.path().display().to_string());
+        assert!(renamed.changes.state_moved);
+        assert_eq!(renamed.hooks.post_hooks[0].execution.stderr, "post failed");
         let meta = project.metadata().read().unwrap();
         assert_eq!(meta.default.as_deref(), Some(next.name()));
         assert!(!meta.workspaces.contains_key(child.name()));
@@ -1610,13 +1674,48 @@ mod tests {
             hooks,
             Box::new(|command, _| {
                 assert_eq!(command, "pre");
-                Err("refused".to_string())
+                HookExecution {
+                    status: HookStatus::Exited { code: 1 },
+                    stderr: "refused".to_string(),
+                }
             }),
         );
-        let result = child.rename("next", &hooks, "test", |_| panic!("rename completed"));
-        assert!(matches!(result, Err(Error::HookFailed { .. })));
+        let error = child
+            .rename("next", &hooks, "test", |_| panic!("rename completed"))
+            .unwrap_err();
+        assert!(matches!(error.failure, Failure::PreHook(_)));
+        let report = error.result.unwrap();
+        assert_eq!(report.hooks.pre_hooks[0].execution.stderr, "refused");
+        assert!(report.hooks.post_hooks.is_empty());
+        assert!(!report.changes.worktree_moved);
         assert!(child.path().is_dir());
         assert!(!child.project().worktrees_path().join("next").exists());
+    }
+
+    #[test]
+    fn rename_reports_the_move_when_worktree_repair_cannot_start() {
+        let (_dir, _parent, child, _fork) = parent_child();
+        let next = Workspace::new(child.project().clone(), "next".to_string());
+        std::fs::remove_file(child.path().join(".git")).unwrap();
+        let hooks = HookRunner::with_exec(
+            serde_json::from_str(r#"{"workspace_rename_post":"unexpected"}"#).unwrap(),
+            Box::new(|_, _| panic!("cleanup failure reached post hook")),
+        );
+
+        let error = child
+            .rename(next.name(), &hooks, "test", |_| panic!("rename completed"))
+            .unwrap_err();
+        assert!(matches!(
+            error.failure,
+            Failure::Cleanup(Error::NotAWorktree(_))
+        ));
+        let report = error.result.unwrap();
+        assert!(report.changes.worktree_moved);
+        assert!(!report.changes.worktree_repaired);
+        assert!(!report.changes.metadata_updated);
+        assert!(report.hooks.is_empty());
+        assert!(next.path().is_dir());
+        assert!(!child.path().exists());
     }
 
     #[test]
@@ -1629,13 +1728,16 @@ mod tests {
             hooks,
             Box::new(move |_, _| {
                 std::fs::create_dir_all(&destination_state).unwrap();
-                Ok(())
+                HookExecution::success()
             }),
         );
-        let result = child.rename(next.name(), &hooks, "test", |_| panic!("rename completed"));
+        let error = child
+            .rename(next.name(), &hooks, "test", |_| panic!("rename completed"))
+            .unwrap_err();
         assert!(
-            matches!(result, Err(Error::WorkspaceStateExists(path)) if path == next.state_path())
+            matches!(error.failure, Failure::Operation(Error::WorkspaceStateExists(path)) if path == next.state_path())
         );
+        assert_eq!(error.result.unwrap().hooks.pre_hooks.len(), 1);
         assert!(child.path().is_dir());
         assert!(!next.path().exists());
     }
@@ -2611,11 +2713,11 @@ mod tests {
         let anchor = parent_ws.worktree().unwrap();
         let lock = project.lock("test").unwrap();
 
-        let plan = plan_relinks(&project, &meta, &anchor).unwrap();
-        let applied = apply_relinks(&project, plan, &anchor, &lock).unwrap();
+        let mut plan = plan_relinks(&project, &meta, &anchor).unwrap();
+        apply_relinks(&project, &mut plan, &anchor, &lock).unwrap();
 
-        assert_eq!(applied.relinks().len(), 1);
-        assert!(applied.unrepairable().is_empty());
+        assert_eq!(plan.relinks().len(), 1);
+        assert!(plan.unrepairable().is_empty());
         for ws in project.workspaces().unwrap() {
             assert!(ws.worktree().is_ok());
         }
@@ -2646,10 +2748,10 @@ mod tests {
         let anchor = parent_ws.worktree().unwrap();
         let lock = project.lock("test").unwrap();
 
-        let plan = plan_relinks(&project, &meta, &anchor).unwrap();
-        let applied = apply_relinks(&project, plan, &anchor, &lock).unwrap();
+        let mut plan = plan_relinks(&project, &meta, &anchor).unwrap();
+        apply_relinks(&project, &mut plan, &anchor, &lock).unwrap();
 
-        assert!(applied.is_empty());
+        assert!(plan.is_empty());
         let status = child_ws.worktree().unwrap().status().unwrap();
         assert_eq!(
             status.index,
