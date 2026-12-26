@@ -179,7 +179,7 @@ pub struct ProjectCreationResult<'a> {
 /// The machine result of `add` and `branch`. The branch is null for a detached checkout. The parent
 /// is null for a root workspace. The reparented list holds the child that `--parent-of` moves onto
 /// the new workspace, and is empty otherwise.
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct WorkspaceCreationResult<'a> {
     /// The project name.
     pub project: &'a str,

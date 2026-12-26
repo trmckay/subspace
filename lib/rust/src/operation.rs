@@ -18,6 +18,9 @@ pub mod results;
 /// Project and workspace setting operations.
 pub mod setting;
 
+/// Workspace creation operations.
+pub mod workspace;
+
 /// The stage that prevented an operation from succeeding.
 #[derive(Debug, thiserror::Error)]
 pub enum Failure<E = Error> {
