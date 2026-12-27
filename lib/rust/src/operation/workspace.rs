@@ -5,9 +5,14 @@ use crate::{
 };
 
 mod create;
+mod merge;
 
 pub use create::{
     BranchMismatch, ConfirmBranch, CreationOptions, CreationPlacement, CreationStart, create,
+};
+pub use merge::{
+    MergeGitStep, MergeInteraction, MergeOptions, MergeOutcome, MergeRemoval, MergeSquash, merge,
+    select_merge_commits,
 };
 
 /// The uncommitted changes to copy from a source workspace.

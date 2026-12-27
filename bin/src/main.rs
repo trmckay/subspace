@@ -15,11 +15,15 @@ use subspace::{
     git::GitFileStatus,
     hook::{
         Fields, HookReports, HookRunner, Kind as HookKind, Stdout as HookStdout, project_fields,
-        removal_hooks, workspace_fields,
+        workspace_fields,
     },
     metadata::{IntegrationState, ParentEdge, ProjectMeta, SquashMode},
     operation::{
         Failure, MutationProgress, OperationResult,
+        integration::{
+            clear_integration, recovery_operation, remove_integration, require_no_integration,
+            restore_destination_changes,
+        },
         preview::{
             IntegrationEffect, MergeEffect, PreviewEffect, ProjectCloneEffect, ProjectEffect,
             ProjectInitEffect, ProjectMoveEffect, ProjectRemovalEffect, ProjectRenameEffect,
@@ -32,22 +36,25 @@ use subspace::{
         setting::{self, SettingChange},
         workspace::{
             self as workspace_operation, BranchMismatch, ConfirmBranch, CreationOptions,
-            CreationPlacement, CreationStart, WorktreeChanges,
+            CreationPlacement, CreationStart, MergeGitStep, MergeInteraction, MergeOptions,
+            MergeOutcome, MergeRemoval, MergeSquash, WorktreeChanges, select_merge_commits,
         },
     },
     paths,
     project::{Project, ProjectLock, move_target_path, rename_target_path, validate_project_name},
     registry::{GlobalState, Registry},
-    removal::{RemovalError, RemovalOptions, RemovalOutcome, remove_workspace},
+    removal::{
+        BranchDeletionWarning, RemovalError, RemovalOptions, RemovalOutcome, remove_workspace,
+    },
     revision::{Revision, Sha},
     scope::{Context, Scope, TargetScope},
     snapshot,
     workspace::{
-        RebaseIo, RebaseMode, RebaseOutcome, RelinkPlan, RepairPlan, ReparentPlan, Workspace,
-        WorkspaceTree, apply_relinks, plan_relinks, plan_repair, plan_reparents,
-        require_merge_chains_current, validate_name,
+        RebaseIo, RebaseMode, RebaseOutcome, RelinkPlan, RepairPlan, Workspace, WorkspaceTree,
+        apply_relinks, plan_relinks, plan_repair, plan_reparents, require_merge_chains_current,
+        validate_name,
     },
-    worktree::{self, InProgressOperation, Worktree},
+    worktree::{self, GitIo, InProgressOperation, Worktree},
 };
 
 mod format;
@@ -1098,25 +1105,6 @@ fn cli_untracked(command: &Cmd) -> bool {
     )
 }
 
-fn merge_commits(
-    wt: &Worktree,
-    dest: &impl Revision,
-    source: &impl Revision,
-    edge: Option<&subspace::metadata::ParentEdge>,
-    all: bool,
-) -> Result<(Vec<Sha>, Vec<Sha>, Sha)> {
-    let anchor = if all {
-        wt.merge_base(dest, source)?
-    } else {
-        let edge = edge.ok_or_else(|| anyhow::anyhow!("source has no parent; use --all"))?;
-        if !wt.is_ancestor(&edge.base, source)? {
-            bail!("source fork point is not in its history");
-        }
-        edge.base
-    };
-    Ok((wt.list_revisions(&anchor, source)?, Vec::new(), anchor))
-}
-
 fn integration_preview(state: &GlobalState, cli: &Cli) -> Result<results::IntegrationPreview> {
     integration_preview_in_context(state, cli, resolve_context(state, cli)?)
 }
@@ -1151,7 +1139,7 @@ fn integration_preview_in_context(
             let source_wt = source_ws.worktree()?;
             let source_head = source_wt.head()?;
             require_merge_chains_current(ws, &source_ws, &meta)?;
-            let (selected, skipped, anchor) = merge_commits(
+            let (selected, anchor) = select_merge_commits(
                 &wt,
                 &base,
                 &source_head,
@@ -1159,7 +1147,7 @@ fn integration_preview_in_context(
                 *all,
             )?;
             applied = selected.iter().map(|sha| sha.sha()).collect();
-            dropped = skipped.iter().map(|sha| sha.sha()).collect();
+            dropped = Vec::new();
             let source_status = source_wt.status()?;
             let destination_status = wt.status()?;
             if cli_staged(&cli.command) {
@@ -1196,9 +1184,7 @@ fn integration_preview_in_context(
             let destination_dirty = integration_paths(&destination_status);
             let merge_base = wt.merge_base(&base, &source_head)?;
             let destination_commits = wt.list_revisions(&merge_base, &base)?;
-            let mut source_candidates = selected.clone();
-            source_candidates.extend(skipped);
-            let source_committed = committed_paths(&wt, &source_candidates)?;
+            let source_committed = committed_paths(&wt, &selected)?;
             let destination_committed = committed_paths(&wt, &destination_commits)?;
             overlap = common_paths(&source_committed, &destination_committed);
             overlap.extend(common_paths(&requested_staged, &destination_dirty));
@@ -3564,22 +3550,6 @@ fn report_repair(
     }
 }
 
-/// Refuses to replace recovery state from an unfinished integration.
-fn require_no_integration(meta: &ProjectMeta, workspace: &Workspace) -> Result<()> {
-    if let Some(integration) = meta
-        .workspaces
-        .get(workspace.name())
-        .and_then(|entry| entry.integration.as_ref())
-    {
-        let operation = recovery_operation(integration)?;
-        bail!(
-            "unfinished {operation} for workspace {}; use {operation} --continue or --abort",
-            workspace.name()
-        );
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn cmd_merge(
     state: &GlobalState,
@@ -3634,340 +3604,116 @@ fn cmd_merge_in_context<R: Write, D: Write, M: Write>(
     remove: bool,
     delete_branch: bool,
 ) -> Result<()> {
-    let dest_ws = ctx.scope.require_workspace()?;
-    let source_ws = ctx.resolve_target(state, source, TargetScope::SameProject)?;
-    let project = ctx.scope.project();
-    let lock = project.lock(&lock_holder(&ctx.scope, &cli.command))?;
-
-    let dest_wt = dest_ws.worktree()?;
-
-    if source_ws.path() == dest_ws.path() {
-        bail!("source and base resolve to the same workspace");
-    }
-
-    let meta = project.metadata().read()?;
-    require_no_integration(&meta, dest_ws)?;
-    let original_base = dest_ws.parent_edge(&meta);
-    require_merge_chains_current(dest_ws, &source_ws, &meta)?;
-
-    let base_head = dest_wt.head()?;
-    let source_wt = source_ws.worktree()?;
-    let source_head = source_wt.head()?;
-    let source_status = source_wt.status()?;
-    let staged_dirty = !source_status.index.is_empty();
-    let unstaged_dirty = source_status
-        .worktree
-        .iter()
-        .any(|(_, kind)| *kind != GitFileStatus::Untracked);
-    let untracked_dirty = source_status
-        .worktree
-        .iter()
-        .any(|(_, kind)| *kind == GitFileStatus::Untracked);
-    if remove
-        && ((staged_dirty && !staged)
-            || (unstaged_dirty && !unstaged)
-            || (untracked_dirty && !untracked))
-    {
-        bail!("--remove requires flags for every uncommitted source change");
-    }
-    if squash.is_none() && (staged || unstaged) && !dest_wt.status()?.index.is_empty() {
-        bail!("working-tree merge requires an unstaged destination index");
-    }
-
-    let (commits, _, _) = merge_commits(
-        &dest_wt,
-        &base_head,
-        &source_head,
-        source_ws.parent_edge(&meta).as_ref(),
-        all,
-    )?;
-
-    let no_changes =
-        !(staged && staged_dirty || unstaged && unstaged_dirty || untracked && untracked_dirty);
-    let mut report = results::MergeResult {
-        project: project.name(),
-        workspace: dest_ws.name(),
-        source: source_ws.name(),
-        squash: squash.is_some(),
-        staged,
-        unstaged,
-        untracked,
-        commits: Vec::new(),
-        removed: None,
-        merged: false,
-        head: None,
-        hooks: HookReports::default(),
-    };
-    if commits.is_empty() && no_changes {
-        out.note("nothing to merge");
-        return out.success(&report);
-    }
-
-    if settings.interactive {
-        if settings.verbosity != Verbosity::Quiet {
-            let log_args = ["-1".to_string(), git_color_arg(settings)];
-            for commit in &commits {
-                if out.json() {
-                    let run = dest_wt.log_captured(Some(&commit.sha()), &log_args)?;
-                    for line in run.stdout.lines() {
-                        out.diagnostic(line);
-                    }
-                } else {
-                    dest_wt.log(Some(&commit.sha()), &log_args)?;
-                }
-            }
-        }
-        if report_declined(
-            confirm(
-                settings,
-                &format!(
-                    "merge {} into {}? [y/N] ",
-                    source_ws.full_name(),
-                    dest_ws.full_name()
-                ),
-            )?,
-            "the merge was declined",
-            out,
-        ) {
-            return Ok(());
-        }
-    }
-
-    let mut progress = MutationProgress::default();
-    let mut recovery_saved = false;
-    let outcome: Result<()> = (|| {
-        let destination_stash = if squash.is_some() {
-            dest_wt.stash_destination(&lock)?
-        } else {
-            None
-        };
-        if destination_stash.is_some() {
-            progress.observed();
-        }
-        project.metadata().update(&lock, |metadata| {
-            metadata
-                .workspaces
-                .entry(dest_ws.name().to_string())
-                .or_default()
-                .integration = Some(IntegrationState {
-                original_base,
-                target: squash.as_ref().map(|_| ParentEdge {
-                    name: dest_ws.name().to_string(),
-                    base: base_head.commit(),
-                }),
-                mode: destination_stash
-                    .as_ref()
-                    .map_or_else(|| "merge".to_string(), |sha| format!("merge:stash:{sha}")),
-                squash: squash.clone(),
-            });
+    let destination = ctx.scope.require_workspace()?;
+    let source = ctx.resolve_target(state, source, TargetScope::SameProject)?;
+    let lock_label = lock_holder(&ctx.scope, &cli.command);
+    let result = workspace_operation::merge(
+        destination,
+        &source,
+        MergeOptions {
+            all,
+            squash: squash.as_ref().map(|mode| match mode {
+                SquashMode::Edit => MergeSquash::Edit(Worktree::edit_commit),
+                SquashMode::Message(message) => MergeSquash::Message(message),
+            }),
+            changes: WorktreeChanges {
+                staged,
+                unstaged,
+                untracked,
+            },
+            removal: remove.then_some(MergeRemoval { delete_branch }),
+            lock_label: &lock_label,
+        },
+        hooks,
+        &mut CliMergeInteraction { settings, out },
+    );
+    match result {
+        Ok(MergeOutcome::Declined) => {
+            report_declined(false, "the merge was declined", out);
             Ok(())
-        })?;
-        recovery_saved = true;
-
-        match squash.as_ref() {
-            None => {
-                if !commits.is_empty() {
-                    let pick = if out.json() {
-                        dest_wt
-                            .cherry_pick_commits_captured(&lock, &commits)
-                            .map_err(anyhow::Error::from)
-                            .and_then(|run| {
-                                for line in run.stdout.lines() {
-                                    out.note(line);
-                                }
-                                if !run.status.success() {
-                                    bail!("git exited with status {}", exit_code(&run.status));
-                                }
-                                Ok(())
-                            })
-                    } else {
-                        dest_wt
-                            .cherry_pick_commits(&lock, &commits, settings)
-                            .map_err(anyhow::Error::from)
-                    };
-                    if let Err(error) = pick {
-                        if let Ok(head) = dest_wt.head()
-                            && let Ok(applied) = dest_wt.list_revisions(&base_head, &head)
-                        {
-                            report
-                                .commits
-                                .extend(commits.iter().take(applied.len()).cloned());
-                        }
-                        if dest_wt.operation_in_progress().is_none() {
-                            clear_integration(project, &lock, dest_ws.name())?;
-                            recovery_saved = false;
-                        }
-                        return Err(error);
-                    }
-                    report.commits.clone_from(&commits);
-                    progress.applied();
-                }
-                clear_integration(project, &lock, dest_ws.name())?;
-                recovery_saved = false;
-                if staged || unstaged || untracked {
-                    source_wt.merge_working_tree(&lock, &dest_wt, staged, unstaged, untracked)?;
-                    if staged || unstaged {
-                        dest_wt.unstage_all(&lock)?;
-                    }
-                }
-            }
-            Some(message) => {
-                if !commits.is_empty() {
-                    let run = dest_wt.stage_commits_captured(&lock, &commits)?;
-                    for line in run.stdout.lines() {
-                        out.note(line);
-                    }
-                    if !run.status.success() {
-                        bail!("git exited with status {}", exit_code(&run.status));
-                    }
-                }
-                if staged || unstaged || untracked {
-                    source_wt.merge_working_tree(&lock, &dest_wt, staged, unstaged, untracked)?;
-                    let run = dest_wt.stage_all_captured(&lock)?;
-                    if !run.status.success() {
-                        bail!("git exited with status {}", exit_code(&run.status));
-                    }
-                }
-                if dest_wt.status()?.index.is_empty() && commits.is_empty() {
-                    let restored = destination_stash
-                        .as_ref()
-                        .map(|sha| restore_destination_changes(&dest_wt, &lock, sha))
-                        .transpose();
-                    clear_integration(project, &lock, dest_ws.name())?;
-                    restored?;
-                    out.note("nothing to merge");
-                    return Ok(());
-                }
-                let status = match message {
-                    SquashMode::Edit => dest_wt.edit_commit(&lock)?,
-                    SquashMode::Message(message) => {
-                        let run = dest_wt.create_commit_captured(&lock, message)?;
-                        for line in run.stdout.lines() {
-                            out.note(line);
-                        }
-                        run.status
-                    }
-                };
-                if !status.success() {
-                    bail!("git exited with status {}", exit_code(&status));
-                }
-            }
         }
-
-        report.commits = commits;
-        report.merged = true;
-        progress.applied();
-
-        let restored = destination_stash
-            .as_ref()
-            .map(|sha| restore_destination_changes(&dest_wt, &lock, sha))
-            .transpose();
-        if recovery_saved {
-            clear_integration(project, &lock, dest_ws.name())?;
-            recovery_saved = false;
+        Ok(MergeOutcome::NothingToMerge(report)) => {
+            out.note("nothing to merge");
+            out.success(&report)
         }
-        restored?;
-
-        let should_remove = if remove && settings.interactive {
-            confirm(
-                settings,
-                &format!("remove {}? [y/N] ", source_ws.full_name()),
-            )?
-        } else {
-            remove
-        };
-        let pending_hooks = if should_remove {
-            // The removal is decided after the merge, so the pre hooks run here, before the removal
-            // and after the merge, rather than before the lock.
-            let meta = project.metadata().read()?;
-            let plan = plan_reparents(std::slice::from_ref(&source_ws), &meta)?;
-            let pending = removal_hooks(&source_ws, &meta, &plan);
-            progress.pre(hooks, &pending, &mut report.hooks)?;
-            if staged || unstaged || untracked {
-                source_wt.discard_working_tree(&lock, staged, unstaged, untracked)?;
-            }
-            remove_merged_source(
-                &lock,
-                project,
-                &source_ws,
-                delete_branch,
-                plan,
-                &mut report.removed,
-                out,
-            )?;
-            pending
-        } else {
-            Vec::new()
-        };
-
-        drop(lock);
-        progress.post(hooks, &pending_hooks, &mut report.hooks)?;
-        Ok(())
-    })();
-    if outcome.is_err() {
-        if let Ok(head) = dest_wt.head() {
-            if head.sha() != base_head.sha() {
-                progress.observed();
-            }
-            report.head = Some(head.sha());
-        }
-        if recovery_saved || dest_wt.operation_in_progress().is_some() {
-            progress.observed();
-        }
+        Ok(MergeOutcome::Merged { report, .. }) => out.success(&report),
+        Err(error) => out.operation_result(Err(error)),
     }
-    out.operation_result(progress.finish(report, outcome))
 }
 
-/// Removes the merged source workspace and returns its machine record.
-fn remove_merged_source<R: io::Write, D: io::Write, M: io::Write>(
-    lock: &ProjectLock,
-    project: &Project,
-    source_ws: &Workspace,
-    delete_branch: bool,
-    plan: ReparentPlan,
-    removed: &mut Option<results::MergeSourceRemoval>,
-    out: &mut output::Channel<R, D, M>,
-) -> Result<()> {
-    if project.metadata().read()?.default.as_deref() == Some(source_ws.name()) {
-        return Err(Error::IsDefaultWorkspace.into());
-    }
-    let wt = source_ws.worktree()?;
-    let branch = wt.get_branch();
-    let path = source_ws.path().display().to_string();
-    wt.remove_worktree(lock, false)?;
-    let record = removed.insert(results::MergeSourceRemoval {
-        workspace: source_ws.name().to_string(),
-        path,
-        branch,
-        deleted_branch: None,
-        reparented: Vec::new(),
-    });
-    project.metadata().update(lock, |meta| {
-        if meta.default.as_deref() == Some(source_ws.name()) {
-            return Err(Error::IsDefaultWorkspace);
+struct CliMergeInteraction<'a, R: Write, D: Write, M: Write> {
+    settings: ClientSettings,
+    out: &'a mut output::Channel<R, D, M>,
+}
+
+impl<R: Write, D: Write, M: Write> MergeInteraction for CliMergeInteraction<'_, R, D, M> {
+    fn confirm_merge(
+        &mut self,
+        destination: &Workspace,
+        source: &Workspace,
+        commits: &[Sha],
+    ) -> subspace::error::Result<bool> {
+        if !self.settings.interactive {
+            return Ok(true);
         }
-        plan.apply(meta);
-        meta.workspaces.remove(source_ws.name());
-        Ok(())
-    })?;
-    record.reparented.extend(
-        plan.reparented()
-            .map(|(child, parent)| results::ParentChange {
-                workspace: child.to_string(),
-                parent: parent.map(str::to_string),
-            }),
-    );
-    let source_state = source_ws.state_path();
-    if source_state.exists() {
-        std::fs::remove_dir_all(&source_state)?;
+        if self.settings.verbosity != Verbosity::Quiet {
+            let worktree = destination.worktree()?;
+            let log_args = ["-1".to_string(), git_color_arg(self.settings)];
+            for commit in commits {
+                if self.out.json() {
+                    let run = worktree.log_captured(Some(&commit.sha()), &log_args)?;
+                    self.git_diagnostic(&run.stdout);
+                } else {
+                    worktree.log(Some(&commit.sha()), &log_args)?;
+                }
+            }
+        }
+        Ok(confirm(
+            self.settings,
+            &format!(
+                "merge {} into {}? [y/N] ",
+                source.full_name(),
+                destination.full_name()
+            ),
+        )?)
     }
-    if delete_branch && let Some(branch_name) = record.branch.clone() {
-        match project.delete_branch(lock, &branch_name) {
-            Ok(()) => record.deleted_branch = Some(branch_name),
-            Err(e) => out.diagnostic(&format!("git branch delete failed: {}", e)),
+
+    fn confirm_removal(&mut self, source: &Workspace) -> subspace::error::Result<bool> {
+        if !self.settings.interactive {
+            return Ok(true);
+        }
+        Ok(confirm(
+            self.settings,
+            &format!("remove {}? [y/N] ", source.full_name()),
+        )?)
+    }
+
+    fn git_io(&self, step: MergeGitStep) -> GitIo {
+        if matches!(step, MergeGitStep::Replay) && !self.out.json() {
+            GitIo::Inherit {
+                quiet: self.settings.quiet(),
+            }
+        } else {
+            GitIo::CaptureStdout
         }
     }
-    Ok(())
+
+    fn git_output(&mut self, stdout: &str) {
+        for line in stdout.lines() {
+            self.out.note(line);
+        }
+    }
+
+    fn git_diagnostic(&mut self, stderr: &str) {
+        for line in stderr.lines() {
+            self.out.diagnostic(line);
+        }
+    }
+
+    fn branch_deletion_failed(&mut self, warning: BranchDeletionWarning) {
+        self.out
+            .diagnostic(&format!("git branch delete failed: {}", warning.error));
+    }
 }
 
 /// Prompts on stderr and reads a yes or no answer from stdin. Returns `false` when the run is not
@@ -4058,7 +3804,11 @@ fn complete_merge_recovery(
         }
         let status = match message {
             SquashMode::Edit => worktree.edit_commit(lock)?,
-            SquashMode::Message(message) => worktree.create_commit_captured(lock, message)?.status,
+            SquashMode::Message(message) => {
+                worktree
+                    .commit_allow_empty(lock, message, GitIo::CaptureStdout)?
+                    .status
+            }
         };
         if !status.success() {
             bail!("git commit failed with status {}", exit_code(&status));
@@ -4071,17 +3821,6 @@ fn complete_merge_recovery(
     })
 }
 
-fn restore_destination_changes(worktree: &Worktree, lock: &ProjectLock, sha: &str) -> Result<()> {
-    let result = worktree.apply_destination_stash(lock, sha)?;
-    if !result.status.success() {
-        worktree.unstage_all(lock)?;
-        bail!("could not restore destination changes; saved stash: {sha}");
-    }
-    worktree.unstage_all(lock)?;
-    worktree.drop_destination_stash(lock, sha)?;
-    Ok(())
-}
-
 fn finish_integration_recovery<'a>(
     project: &'a Project,
     workspace: &'a Workspace,
@@ -4091,7 +3830,7 @@ fn finish_integration_recovery<'a>(
     continue_integration: bool,
     force: bool,
 ) -> OperationResult<results::IntegrationRecoveryResult<'a>, anyhow::Error> {
-    let operation = recovery_operation(integration)?;
+    let operation = recovery_operation(integration).map_err(anyhow::Error::from)?;
     let previous_head = worktree.head().ok().map(|head| head.sha());
     let previous_operation = worktree.operation_in_progress();
     let mut report = results::IntegrationRecoveryResult {
@@ -4142,7 +3881,9 @@ fn finish_integration_recovery<'a>(
         report.outcome = outcome;
         progress.applied();
         let restored = stash
-            .map(|sha| restore_destination_changes(worktree, lock, sha))
+            .map(|sha| {
+                restore_destination_changes(worktree, lock, sha, GitIo::CaptureStdout, |_| {})
+            })
             .transpose();
         let edge_moved = continue_integration
             && parent
@@ -4177,29 +3918,6 @@ fn finish_integration_recovery<'a>(
         }
     }
     progress.finish(report, outcome)
-}
-
-fn clear_integration(project: &Project, lock: &ProjectLock, workspace: &str) -> Result<()> {
-    project.metadata().update(lock, |metadata| {
-        remove_integration(metadata, workspace);
-        Ok(())
-    })?;
-    Ok(())
-}
-
-fn remove_integration(metadata: &mut ProjectMeta, workspace: &str) {
-    if let Some(entry) = metadata.workspaces.get_mut(workspace) {
-        entry.integration = None;
-    }
-}
-
-fn recovery_operation(integration: &IntegrationState) -> Result<&'static str> {
-    match integration.mode.as_str() {
-        "merge" => Ok("merge"),
-        mode if mode.starts_with("merge:stash:") => Ok("merge"),
-        mode if mode.starts_with("rebase:") => Ok("rebase"),
-        _ => bail!("invalid stored integration mode"),
-    }
 }
 
 fn require_recovery_operation(
@@ -6867,7 +6585,7 @@ mod tests {
         let wt = root.worktree().unwrap();
         let lock = fixture.project.lock("test").unwrap();
         let source = Sha::from_hex(&git_head(&fixture.child)).unwrap();
-        let run = wt.stage_commits_captured(&lock, &[source]).unwrap();
+        let run = wt.stage_commits(&lock, &[source], GitIo::Capture).unwrap();
         assert!(!run.status.success());
         std::fs::write(fixture.root.join("conflict.txt"), "resolved\n").unwrap();
         git(&fixture.root, &["add", "conflict.txt"]);
@@ -7631,28 +7349,27 @@ mod tests {
             },
         };
         let mut out = output::Stdio::stdio(true, Verbosity::Normal);
-        assert!(
-            cmd_merge(
-                &fixture.state,
-                &cli,
-                &HookRunner::new(Default::default(), subspace::hook::Stdout::Diagnostic),
-                ClientSettings {
-                    color: false,
-                    interactive: false,
-                    verbosity: Verbosity::Normal
-                },
-                &mut out,
-                "root",
-                None,
-                true,
-                false,
-                false,
-                false,
-                false,
-                false
-            )
-            .is_err()
-        );
+        cmd_merge(
+            &fixture.state,
+            &cli,
+            &HookRunner::new(Default::default(), subspace::hook::Stdout::Diagnostic),
+            ClientSettings {
+                color: false,
+                interactive: false,
+                verbosity: Verbosity::Normal,
+            },
+            &mut out,
+            "root",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out.finish(), 1);
         assert_eq!(
             project.metadata().read().unwrap().workspaces["child"]
                 .integration
@@ -7715,21 +7432,24 @@ mod tests {
             .parent
             .clone()
             .unwrap();
-        let missing = merge_commits(&wt, &wt.head().unwrap(), &source, None, false).unwrap_err();
+        let missing =
+            select_merge_commits(&wt, &wt.head().unwrap(), &source, None, false).unwrap_err();
         assert!(missing.to_string().contains("use --all"));
-        let (full, _, common) =
-            merge_commits(&wt, &wt.head().unwrap(), &source, Some(&edge), true).unwrap();
+        let (full, common) =
+            select_merge_commits(&wt, &wt.head().unwrap(), &source, Some(&edge), true).unwrap();
         assert_eq!(full.len(), 2);
         assert_eq!(full[1], source);
         assert_ne!(common, edge.base);
-        let (selected, _, anchor) =
-            merge_commits(&wt, &wt.head().unwrap(), &source, Some(&edge), false).unwrap();
+        let (selected, anchor) =
+            select_merge_commits(&wt, &wt.head().unwrap(), &source, Some(&edge), false).unwrap();
         assert_eq!(selected, vec![source]);
         assert_eq!(anchor, edge.base);
         let lock = fixture.project.lock("test").unwrap();
-        let result = wt.stage_commits_captured(&lock, &selected).unwrap();
+        let result = wt.stage_commits(&lock, &selected, GitIo::Capture).unwrap();
         assert!(result.status.success());
-        let result = wt.create_commit_captured(&lock, "squash").unwrap();
+        let result = wt
+            .commit_allow_empty(&lock, "squash", GitIo::Capture)
+            .unwrap();
         assert!(result.status.success());
         assert!(fixture.child.join("source.txt").exists());
         assert!(!fixture.child.join("parent.txt").exists());
@@ -9592,6 +9312,16 @@ mod tests {
         assert!(fixture.project.path().join("post-marker").exists());
     }
 
+    fn merge_removal_options() -> MergeOptions<'static> {
+        MergeOptions {
+            all: false,
+            squash: None,
+            changes: WorktreeChanges::default(),
+            removal: Some(MergeRemoval::default()),
+            lock_label: "test",
+        }
+    }
+
     #[test]
     fn merge_removal_keeps_failed_source_metadata_and_state() {
         let fixture = removal_fixture();
@@ -9602,27 +9332,28 @@ mod tests {
         )
         .unwrap();
         git(
+            &fixture.parent.path(),
+            &["commit", "-q", "--allow-empty", "-m", "source change"],
+        );
+        git(
             &fixture.root,
             &["worktree", "lock", fixture.parent.path().to_str().unwrap()],
         );
-        let lock = fixture.project.lock("test").unwrap();
-        let meta = fixture.project.metadata().read().unwrap();
-        let plan = plan_reparents(std::slice::from_ref(&fixture.parent), &meta).unwrap();
-        let mut out = test_channel();
 
-        assert!(
-            remove_merged_source(
-                &lock,
-                &fixture.project,
-                &fixture.parent,
-                false,
-                plan,
-                &mut None,
-                &mut out
-            )
-            .is_err()
-        );
-        drop(lock);
+        let root = Workspace::get(&fixture.project, "root").unwrap();
+        let hooks = HookRunner::new(Default::default(), HookStdout::Diagnostic);
+        let error = workspace_operation::merge(
+            &root,
+            &fixture.parent,
+            merge_removal_options(),
+            &hooks,
+            &mut (),
+        )
+        .unwrap_err();
+        assert!(matches!(error.failure, Failure::Cleanup(_)));
+        let report = error.result.unwrap();
+        assert!(report.merged);
+        assert!(report.removed.is_none());
 
         let metadata = fixture.project.metadata().read().unwrap();
         assert!(metadata.workspaces.contains_key("parent"));
@@ -9638,42 +9369,219 @@ mod tests {
             "workspace data",
         )
         .unwrap();
-        let lock = fixture.project.lock("test").unwrap();
-        let meta = fixture.project.metadata().read().unwrap();
-        let plan = plan_reparents(std::slice::from_ref(&fixture.parent), &meta).unwrap();
-        let mut out = test_channel();
-
-        let mut removed = None;
-        remove_merged_source(
-            &lock,
-            &fixture.project,
+        git(
+            &fixture.parent.path(),
+            &["commit", "-q", "--allow-empty", "-m", "source change"],
+        );
+        let root = Workspace::get(&fixture.project, "root").unwrap();
+        let hooks = HookRunner::new(Default::default(), HookStdout::Diagnostic);
+        let MergeOutcome::Merged {
+            report,
+            removal_declined: false,
+        } = workspace_operation::merge(
+            &root,
             &fixture.parent,
-            false,
-            plan,
-            &mut removed,
-            &mut out,
+            merge_removal_options(),
+            &hooks,
+            &mut (),
         )
-        .unwrap();
-        assert_eq!(removed.unwrap().workspace, "parent");
-        drop(lock);
+        .unwrap()
+        else {
+            panic!("expected the merge to remove its source");
+        };
+        let removed = report.removed.unwrap();
+        assert_eq!(removed.workspace, fixture.parent.name());
+        assert_eq!(removed.reparented[0].workspace, fixture.child.name());
+        assert_eq!(removed.reparented[0].parent.as_deref(), Some(root.name()));
 
         assert!(!fixture.parent.state_path().exists());
         let metadata = fixture.project.metadata().read().unwrap();
         assert!(!metadata.workspaces.contains_key("parent"));
+        workspace_operation::create(
+            &fixture.project,
+            fixture.parent.name(),
+            CreationOptions {
+                placement: CreationPlacement::ChildOf(&root),
+                start: CreationStart::Workspace(&root),
+                branch: Some("parent-reused"),
+                detach: false,
+                changes: WorktreeChanges::default(),
+                lock_label: "test",
+            },
+            &hooks,
+            None,
+        )
+        .unwrap();
+        assert!(!fixture.parent.state_path().join("data.json").exists());
+    }
+
+    #[test]
+    fn merge_removal_reports_branch_warning_and_runs_all_post_hooks() {
+        struct Warnings(Vec<BranchDeletionWarning>);
+        impl MergeInteraction for Warnings {
+            fn branch_deletion_failed(&mut self, warning: BranchDeletionWarning) {
+                self.0.push(warning);
+            }
+        }
+
+        let fixture = removal_fixture();
+        let source = &fixture.parent;
+        let root = Workspace::get(&fixture.project, "root").unwrap();
+        let root_path = root.path();
+        let source_path = source.path();
+        std::fs::write(source_path.join("source.txt"), "source").unwrap();
+        git(&source_path, &["add", "source.txt"]);
+        git(&source_path, &["commit", "-qm", "source commit"]);
         git(
-            &fixture.root,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "-b",
-                "parent-reused",
-                fixture.parent.path().to_str().unwrap(),
-                "HEAD",
-            ],
+            &root_path,
+            &["commit", "-q", "--allow-empty", "-m", "destination commit"],
         );
-        let reused = Workspace::new(fixture.project.clone(), "parent".to_string());
-        std::fs::create_dir_all(reused.state_path()).unwrap();
-        assert!(!reused.state_path().join("data.json").exists());
+        let source_branch = source.worktree().unwrap().get_branch().unwrap();
+
+        let project = fixture.project.clone();
+        let hooks = HookRunner::with_exec(
+            serde_json::from_str(
+                r#"{"workspace_remove_pre":"pre", "workspace_remove_post":"post-remove", "workspace_reparent_post":"post-reparent"}"#,
+            ).unwrap(),
+            Box::new(move |command, _| {
+                assert!(root_path.join("source.txt").exists());
+                if command == "pre" {
+                    assert!(source_path.exists());
+                } else {
+                    assert!(!source_path.exists());
+                    let _lock = project.lock("post hook").expect("post-hooks run after releasing the lock");
+                }
+                if command == "post-remove" {
+                    HookExecution { status: HookStatus::Exited { code: 1 }, stderr: String::new() }
+                } else {
+                    HookExecution::success()
+                }
+            }),
+        );
+        let mut warnings = Warnings(Vec::new());
+        let error = workspace_operation::merge(
+            &root,
+            source,
+            MergeOptions {
+                removal: Some(MergeRemoval {
+                    delete_branch: true,
+                }),
+                ..merge_removal_options()
+            },
+            &hooks,
+            &mut warnings,
+        )
+        .unwrap_err();
+        assert!(matches!(error.failure, Failure::PostHook(_)));
+        let report = error.result.unwrap();
+        assert!(report.merged);
+        let removed = report.removed.unwrap();
+        assert_eq!(removed.branch.as_deref(), Some(source_branch.as_str()));
+        assert!(removed.deleted_branch.is_none());
+        assert!(root.worktree().unwrap().has_branch(&source_branch));
+        assert_eq!(warnings.0.len(), 1);
+        assert_eq!(warnings.0[0].branch, source_branch);
+        assert_eq!(
+            report.hooks.pre_hooks[0].workspace.as_deref(),
+            Some(source.name())
+        );
+        let post_workspaces: Vec<_> = report
+            .hooks
+            .post_hooks
+            .iter()
+            .map(|hook| hook.workspace.as_deref())
+            .collect();
+        assert_eq!(
+            post_workspaces,
+            [Some(source.name()), Some(fixture.child.name())]
+        );
+    }
+
+    #[test]
+    fn merge_confirms_before_mutating_and_removal_decline_keeps_the_merge() {
+        struct Decisions<'a> {
+            root: &'a Path,
+            selected: Sha,
+            merge: bool,
+            asked_removal: bool,
+        }
+
+        impl MergeInteraction for Decisions<'_> {
+            fn confirm_merge(
+                &mut self,
+                _: &Workspace,
+                _: &Workspace,
+                commits: &[Sha],
+            ) -> subspace::error::Result<bool> {
+                assert_eq!(commits, &[self.selected]);
+                assert!(!self.root.join("change.txt").exists());
+                Ok(self.merge)
+            }
+
+            fn confirm_removal(&mut self, source: &Workspace) -> subspace::error::Result<bool> {
+                self.asked_removal = true;
+                assert!(self.root.join("change.txt").exists());
+                assert!(source.path().exists());
+                Ok(false)
+            }
+        }
+
+        let fixture = removal_fixture();
+        let source = &fixture.parent;
+        std::fs::write(source.path().join("change.txt"), "from source").unwrap();
+        git(&source.path(), &["add", "change.txt"]);
+        git(&source.path(), &["commit", "-q", "-m", "source change"]);
+        let root = Workspace::get(&fixture.project, "root").unwrap();
+        let selected = source.worktree().unwrap().head().unwrap().commit();
+        let hooks = HookRunner::with_exec(
+            serde_json::from_str(
+                r#"{"workspace_remove_pre":"unexpected", "workspace_remove_post":"unexpected"}"#,
+            )
+            .unwrap(),
+            Box::new(|_, _| panic!("declined removal must not run hooks")),
+        );
+
+        let mut decisions = Decisions {
+            root: &fixture.root,
+            selected,
+            merge: false,
+            asked_removal: false,
+        };
+        let result = workspace_operation::merge(
+            &root,
+            source,
+            merge_removal_options(),
+            &hooks,
+            &mut decisions,
+        )
+        .unwrap();
+        assert!(matches!(result, MergeOutcome::Declined));
+        assert!(!decisions.asked_removal);
+        assert!(!fixture.root.join("change.txt").exists());
+
+        decisions.merge = true;
+        let result = workspace_operation::merge(
+            &root,
+            source,
+            merge_removal_options(),
+            &hooks,
+            &mut decisions,
+        )
+        .unwrap();
+        let MergeOutcome::Merged {
+            report,
+            removal_declined: true,
+        } = result
+        else {
+            panic!("expected the merge to land without removing the source");
+        };
+        assert!(decisions.asked_removal);
+        assert_eq!(report.commits, vec![selected]);
+        assert!(report.removed.is_none());
+        assert!(source.path().exists());
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("change.txt")).unwrap(),
+            "from source"
+        );
     }
 }

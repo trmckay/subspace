@@ -107,6 +107,50 @@ pub enum Error {
         source: Box<Error>,
     },
 
+    /// Source and destination are the same workspace.
+    #[error("source and base resolve to the same workspace")]
+    MergeSameWorkspace,
+
+    /// A merge using a fork point requires the source to have a parent.
+    #[error("source has no parent; use --all")]
+    MergeSourceWithoutParent,
+
+    /// Removal would discard source changes that the merge did not select.
+    #[error("--remove requires flags for every uncommitted source change")]
+    MergeRemovalUnselectedChanges,
+
+    /// A non-squash merge cannot transfer tracked changes into a staged index.
+    #[error("working-tree merge requires an unstaged destination index")]
+    MergeDestinationStaged,
+
+    /// A Git command exited unsuccessfully during a merge.
+    #[error("git exited with status {status}", status = .status.code().map_or_else(|| "signal".to_string(), |code| code.to_string()))]
+    MergeGitExit {
+        /// The status Git returned.
+        status: std::process::ExitStatus,
+        /// The diagnostic output Git returned.
+        stderr: String,
+    },
+
+    /// Recovery state already exists for this workspace.
+    #[error(
+        "unfinished {operation} for workspace {workspace}; use {operation} --continue or --abort"
+    )]
+    UnfinishedIntegration {
+        /// The operation to continue or abort.
+        operation: &'static str,
+        /// The workspace with recovery state.
+        workspace: String,
+    },
+
+    /// The stored integration mode is not recognized.
+    #[error("invalid stored integration mode")]
+    InvalidIntegrationMode,
+
+    /// Destination changes could not be reapplied from their stash.
+    #[error("could not restore destination changes; saved stash: {0}")]
+    DestinationStashRestore(String),
+
     /// An unrecognized sigil was provided.
     #[error("unknown sigil: {0}")]
     UnknownSigil(String),

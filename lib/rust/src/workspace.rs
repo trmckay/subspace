@@ -1472,6 +1472,7 @@ mod tests {
     use crate::hook::{HookExecution, HookStatus, Phase};
     use crate::metadata::WorkspaceMeta;
     use crate::test_support::{commit, git, rev};
+    use crate::worktree::GitIo;
     use std::path::Path;
 
     /// Builds a project whose `parent` workspace holds two commits, and whose `child` workspace
@@ -1770,7 +1771,7 @@ mod tests {
         let before = parent_worktree.head().unwrap();
         let lock = parent.project().lock("test").unwrap();
         let run = parent_worktree
-            .cherry_pick_commits_captured(&lock, &[child_head])
+            .pick_commits(&lock, &[child_head], GitIo::Capture)
             .unwrap();
         assert!(run.status.success());
         let after = parent_worktree.head().unwrap();
@@ -1805,7 +1806,7 @@ mod tests {
         let before = wt.head().unwrap();
         let lock = parent.project().lock("test").unwrap();
         let run = wt
-            .cherry_pick_commits_captured(&lock, edge.ahead.as_ref().unwrap())
+            .pick_commits(&lock, edge.ahead.as_ref().unwrap(), GitIo::Capture)
             .unwrap();
         assert!(run.status.success());
         assert_eq!(
@@ -1833,7 +1834,7 @@ mod tests {
         let before = wt.head().unwrap();
         let lock = parent.project().lock("test").unwrap();
         let run = wt
-            .stage_commits_captured(&lock, edge.ahead.as_ref().unwrap())
+            .stage_commits(&lock, edge.ahead.as_ref().unwrap(), GitIo::Capture)
             .unwrap();
         assert!(run.status.success());
         assert_eq!(wt.head().unwrap(), before);
@@ -1849,7 +1850,7 @@ mod tests {
         let before = parent_worktree.head().unwrap();
         let lock = parent.project().lock("test").unwrap();
         let run = parent_worktree
-            .stage_commits_captured(&lock, &[child_head])
+            .stage_commits(&lock, &[child_head], GitIo::Capture)
             .unwrap();
         assert!(run.status.success());
         assert_eq!(parent_worktree.head().unwrap(), before);
@@ -3457,7 +3458,7 @@ mod tests {
         let child_wt = child_ws.worktree().unwrap();
 
         let picked = child_wt
-            .cherry_pick_commits_captured(&lock, std::slice::from_ref(&parent_head))
+            .pick_commits(&lock, std::slice::from_ref(&parent_head), GitIo::Capture)
             .unwrap();
         assert!(picked.status.success());
     }
@@ -3481,7 +3482,7 @@ mod tests {
         assert!(squashed.status.success());
 
         let committed = child_wt
-            .create_commit_captured(&lock, "squash commit")
+            .commit_allow_empty(&lock, "squash commit", GitIo::Capture)
             .unwrap();
         assert!(committed.status.success());
     }
