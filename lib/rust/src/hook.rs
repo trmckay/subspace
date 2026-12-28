@@ -4,24 +4,28 @@
 //! mutation should trigger, such as a terminal session, belongs to another tool. A hook is the
 //! seam: one command template per event, configured in `~/.config/subspace/config.json`.
 //!
-//! Each mutation carries two events, a `_pre` event before the change and a `_post` event after
-//! it. A `_pre` command that fails aborts the command before anything changes. A `_post` command
-//! that fails fails the command after the change lands.
+//! A `_pre` hook can veto the change it describes. A `_post` hook can fail the command, but the
+//! change it describes stays in place.
 
 use std::{
     collections::BTreeMap,
+    io::{self, Read},
+    os::{fd::AsFd, unix::process::ExitStatusExt},
     path::{Path, PathBuf},
     process::Command,
+    thread,
+    time::Duration,
 };
 
 use serde::{
-    Deserialize,
+    Deserialize, Serialize, Serializer,
     de::{self, Deserializer, Visitor},
 };
 
 use crate::{
     error::Error,
     metadata::ProjectMeta,
+    project::Project,
     workspace::{ReparentPlan, Workspace},
 };
 
@@ -81,10 +85,9 @@ impl std::fmt::Display for Kind {
 /// When a hook runs against the mutation it reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Phase {
-    /// Before the change, and before the project lock. A failure aborts the command.
+    /// Before the change the hook reports. A failure prevents that change.
     Pre,
-    /// After the change, and after the project lock drops. A failure fails the command and the
-    /// change stays.
+    /// After the change and after the project lock drops. A failure leaves the change in place.
     Post,
 }
 
@@ -169,6 +172,12 @@ const EVENT_NAMES: [&str; 18] = [
     "project_move_pre",
     "project_move_post",
 ];
+
+impl Serialize for Event {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
 
 impl<'de> Deserialize<'de> for Event {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Event, D::Error> {
@@ -308,9 +317,140 @@ impl Hooks {
     }
 }
 
-/// How a runner runs one expanded command, with the environment to run it under. It returns a
-/// message when the command did not succeed.
-pub type HookExec = Box<dyn Fn(&str, &[(String, String)]) -> Result<(), String>>;
+/// How a runner executes one expanded command and collects its status and stderr.
+pub type HookExec = Box<dyn Fn(&str, &[(String, String)]) -> HookExecution>;
+
+/// The outcome of a hook command, independent of its diagnostic output.
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HookStatus {
+    /// The command returned exit status zero.
+    Succeeded,
+    /// The command returned a nonzero exit status.
+    Exited {
+        /// The command's exit code.
+        code: i32,
+    },
+    /// A signal terminated the command.
+    Signaled {
+        /// The signal number.
+        signal: i32,
+    },
+    /// The runner could not run the command or collect its output.
+    Error {
+        /// The reason the runner failed.
+        message: String,
+    },
+}
+
+/// The status and stderr from a hook executor.
+#[derive(Debug, Serialize)]
+pub struct HookExecution {
+    /// The outcome of the command.
+    pub status: HookStatus,
+    /// The command's stderr as UTF-8, with invalid bytes replaced.
+    pub stderr: String,
+}
+
+impl HookExecution {
+    /// A successful command that wrote nothing to stderr.
+    pub fn success() -> Self {
+        Self {
+            status: HookStatus::Succeeded,
+            stderr: String::new(),
+        }
+    }
+
+    fn error(message: String) -> Self {
+        Self {
+            status: HookStatus::Error { message },
+            stderr: String::new(),
+        }
+    }
+}
+
+/// The result of one configured hook invocation, including failures before the shell starts.
+#[derive(Debug, Serialize)]
+pub struct HookReport {
+    /// The configured event name.
+    pub event: Event,
+    /// Which workspace the event concerns, if any.
+    pub workspace: Option<String>,
+    /// The command's status and stderr.
+    #[serde(flatten)]
+    pub execution: HookExecution,
+}
+
+impl HookReport {
+    /// Returns the hook failure, if any, without including stderr in the message.
+    pub fn failure(&self) -> Option<Error> {
+        let message = match &self.execution.status {
+            HookStatus::Succeeded => return None,
+            HookStatus::Exited { code } => format!("exit {code}"),
+            HookStatus::Signaled { signal } => format!("terminated by signal {signal}"),
+            HookStatus::Error { message } => message.clone(),
+        };
+        Some(Error::HookFailed {
+            event: self.event.to_string(),
+            message: match &self.workspace {
+                Some(workspace) => format!("{workspace}: {message}"),
+                None => message,
+            },
+        })
+    }
+}
+
+/// The hooks an operation attempted, in execution order within each phase.
+#[derive(Debug, Default, Serialize)]
+pub struct HookReports {
+    /// Configured pre-hooks reached before the operation stopped or began applying changes.
+    pub pre_hooks: Vec<HookReport>,
+    /// Configured post-hooks reached after the operation applied its changes.
+    pub post_hooks: Vec<HookReport>,
+}
+
+impl HookReports {
+    /// Whether the runner attempted any configured hooks.
+    pub fn is_empty(&self) -> bool {
+        self.pre_hooks.is_empty() && self.post_hooks.is_empty()
+    }
+
+    /// Runs pre-hooks in order and stops at the first failure.
+    pub fn run_pre(&mut self, hooks: &HookRunner, pending: &[(Kind, Fields)]) -> Result<(), Error> {
+        for (kind, fields) in pending {
+            if let Some(report) = hooks.run(*kind, Phase::Pre, fields) {
+                let failure = report.failure();
+                self.pre_hooks.push(report);
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs every post-hook in order and returns an error if any failed.
+    pub fn run_post(
+        &mut self,
+        hooks: &HookRunner,
+        pending: &[(Kind, Fields)],
+    ) -> Result<(), Error> {
+        let mut failures = Vec::new();
+        for (kind, fields) in pending {
+            if let Some(report) = hooks.run(*kind, Phase::Post, fields) {
+                if let Some(error) = report.failure() {
+                    failures.push(error.to_string());
+                }
+                self.post_hooks.push(report);
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::HooksFailed { events: failures })
+        }
+    }
+}
 
 /// Which stream of the caller a hook command writes its stdout to.
 ///
@@ -328,25 +468,30 @@ pub enum Stdout {
 
 /// Runs the configured command for an event.
 ///
-/// An event with no configured command runs nothing and succeeds. A configured command that fails
-/// to expand, fails to spawn, or exits non-zero returns [`Error::HookFailed`], so a `_pre` command
-/// aborts the mutation and a `_post` command fails the finished command. The runner holds an
-/// injectable [`HookExec`], which tests replace to record commands instead of running them.
+/// An event with no configured command produces no report. A configured command produces a
+/// report even if it fails to expand, fails to spawn, or exits nonzero.
 pub struct HookRunner {
     hooks: Hooks,
     exec: HookExec,
 }
 
 impl HookRunner {
-    /// Creates a runner that runs each command under `sh -c`, with the streams of the caller, and
-    /// sends its stdout to `stdout`.
+    /// Creates a runner that runs each command under `sh -c`, captures stderr, and sends stdout to `stdout`.
     ///
     /// The shell is fixed. A hook is one line of shell glue that the user authors, so it needs a
     /// shell every machine has, not the interactive shell of the user.
     pub fn new(hooks: Hooks, stdout: Stdout) -> HookRunner {
         HookRunner::with_exec(
             hooks,
-            Box::new(move |command, env| shell_exec(command, env, stdout, None)),
+            Box::new(move |command, env| shell_exec(command, env, stdout, None, None)),
+        )
+    }
+
+    /// Like [`Self::new`], but forwards stderr as the hook runs and also keeps it in the report.
+    pub fn with_live_stderr(hooks: Hooks, stdout: Stdout, emit: impl Fn(&[u8]) + 'static) -> Self {
+        Self::with_exec(
+            hooks,
+            Box::new(move |command, env| shell_exec(command, env, stdout, None, Some(&emit))),
         )
     }
 
@@ -355,7 +500,7 @@ impl HookRunner {
     pub fn in_directory(hooks: Hooks, stdout: Stdout, cwd: PathBuf) -> HookRunner {
         HookRunner::with_exec(
             hooks,
-            Box::new(move |command, env| shell_exec(command, env, stdout, Some(&cwd))),
+            Box::new(move |command, env| shell_exec(command, env, stdout, Some(&cwd), None)),
         )
     }
 
@@ -365,18 +510,24 @@ impl HookRunner {
     }
 
     /// Runs the command configured for `kind` in `phase`, with `fields` expanded into it.
-    pub fn run(&self, kind: Kind, phase: Phase, fields: &Fields) -> Result<(), Error> {
+    pub fn run(&self, kind: Kind, phase: Phase, fields: &Fields) -> Option<HookReport> {
         let event = Event::new(kind, phase);
-        let Some(template) = self.hooks.command(event) else {
-            return Ok(());
+        let template = self.hooks.command(event)?;
+        let execution = match expand_placeholders(template, fields) {
+            Ok(command) => (self.exec)(&command, &fields.env),
+            Err(error) => HookExecution::error(error.to_string()),
         };
-        let failed = |message: String| Error::HookFailed {
-            event: event.to_string(),
-            message,
-        };
-        let command = expand_placeholders(template, fields).map_err(|e| failed(e.to_string()))?;
-        (self.exec)(&command, &fields.env).map_err(failed)
+        Some(HookReport {
+            event,
+            workspace: (!fields.workspace.is_empty()).then(|| fields.workspace.clone()),
+            execution,
+        })
     }
+}
+
+/// The project identity and environment a project hook receives.
+pub fn project_fields(project: &Project) -> Fields {
+    Fields::new(project.name(), project.path().to_string_lossy()).env(project.identity_env())
 }
 
 /// The hook fields for `workspace`: its project, its path, its name, and the env a hook gets
@@ -420,61 +571,78 @@ pub fn removal_hooks(
     pending
 }
 
-/// Runs every `_post` hook in `pending` against `hooks`, even after one fails.
-///
-/// A `_post` hook runs after its change has already landed, so a failed hook must not stop hooks
-/// for other changes. This runs each pair in order, collects every failure, and returns one
-/// [`Error::HooksFailed`] naming them all, rather than [`Error::HookFailed`] for only the first.
-pub fn run_post_hooks(hooks: &HookRunner, pending: &[(Kind, Fields)]) -> Result<(), Error> {
-    let failures: Vec<String> = pending
-        .iter()
-        .filter_map(|(kind, fields)| hooks.run(*kind, Phase::Post, fields).err())
-        .map(|error| error.to_string())
-        .collect();
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::HooksFailed { events: failures })
-    }
-}
+type LiveStderr<'a> = &'a dyn Fn(&[u8]);
 
-/// Runs `command` under `sh -c`, with `env` layered onto the process environment, and lets it write
-/// to the streams of the caller, so its output reaches the human channel.
-///
-/// Under [`Stdout::Diagnostic`], the shell redirects its own stdout to stderr before it runs the
-/// command, so every descendant writes there too. The redirect is a shell line rather than a file
-/// descriptor call, so it holds on every platform that has `sh`. The error message names the
-/// command the user configured, not the redirected script.
 fn shell_exec(
     command: &str,
     env: &[(String, String)],
     stdout: Stdout,
     cwd: Option<&Path>,
-) -> Result<(), String> {
+    emit: Option<LiveStderr<'_>>,
+) -> HookExecution {
+    capture_shell(command, env, stdout, cwd, emit)
+        .unwrap_or_else(|error| HookExecution::error(error.to_string()))
+}
+
+/// Captures stderr to a file so a background process holding stderr open cannot delay the result.
+fn capture_shell(
+    command: &str,
+    env: &[(String, String)],
+    stdout: Stdout,
+    cwd: Option<&Path>,
+    emit: Option<LiveStderr<'_>>,
+) -> io::Result<HookExecution> {
+    let capture = tempfile::NamedTempFile::new()?;
     let mut shell = Command::new("sh");
     shell
-        .args(["-c", &shell_script(command, stdout)])
-        .envs(env.iter().cloned());
+        .args(["-c", command])
+        .envs(env.iter().cloned())
+        .stderr(capture.as_file().try_clone()?);
+    if stdout == Stdout::Diagnostic {
+        shell.stdout(io::stderr().as_fd().try_clone_to_owned()?);
+    }
     if let Some(cwd) = cwd {
         shell.current_dir(cwd);
     }
-    match shell.status() {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!("{command}: exit {}", status.code().unwrap_or(-1))),
-        Err(error) => Err(format!("{command}: {error}")),
-    }
-}
-
-/// The shell script that runs `command` with its stdout on the stream that `stdout` names.
-///
-/// The `exec` line moves the stdout of the shell itself, so the command and everything it starts
-/// inherit the moved stream. It is a separate line, so a command that starts with a comment or a
-/// redirect still parses.
-fn shell_script(command: &str, stdout: Stdout) -> String {
-    match stdout {
-        Stdout::Inherit => command.to_string(),
-        Stdout::Diagnostic => format!("exec 1>&2\n{command}"),
-    }
+    let mut reader = capture.reopen()?;
+    let mut stderr = Vec::new();
+    let status = if let Some(emit) = emit {
+        let mut child = shell.spawn()?;
+        loop {
+            let status = child.try_wait()?;
+            let unread = reader.metadata()?.len().saturating_sub(stderr.len() as u64);
+            let start = stderr.len();
+            (&mut reader).take(unread).read_to_end(&mut stderr)?;
+            if stderr.len() > start {
+                emit(&stderr[start..]);
+            }
+            if let Some(status) = status {
+                break status;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    } else {
+        let status = shell.status()?;
+        let len = reader.metadata()?.len();
+        reader.take(len).read_to_end(&mut stderr)?;
+        status
+    };
+    let status = if status.success() {
+        HookStatus::Succeeded
+    } else if let Some(code) = status.code() {
+        HookStatus::Exited { code }
+    } else {
+        match status.signal() {
+            Some(signal) => HookStatus::Signaled { signal },
+            None => HookStatus::Error {
+                message: status.to_string(),
+            },
+        }
+    };
+    Ok(HookExecution {
+        status,
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
 }
 
 fn shell_quote(value: &str) -> String {
@@ -567,7 +735,7 @@ mod tests {
             Box::new(move |command: &str, env: &[(String, String)]| {
                 sink.borrow_mut().push(command.to_string());
                 env_sink.borrow_mut().push(env.to_vec());
-                Ok(())
+                HookExecution::success()
             }),
         );
         (runner, log, envs)
@@ -581,7 +749,10 @@ mod tests {
             hooks,
             Box::new(move |command: &str, _env: &[(String, String)]| {
                 sink.borrow_mut().push(command.to_string());
-                Err("exit 1".to_string())
+                HookExecution {
+                    status: HookStatus::Exited { code: 1 },
+                    stderr: String::new(),
+                }
             }),
         );
         (runner, log)
@@ -803,12 +974,16 @@ mod tests {
     #[test]
     fn hook_runs_nothing_for_an_unconfigured_event() {
         let (runner, log) = recording(parse(r#"{"workspace_add_post":"add"}"#));
-        runner
-            .run(Kind::WorkspaceRemove, Phase::Post, &fields())
-            .unwrap();
-        runner
-            .run(Kind::WorkspaceAdd, Phase::Pre, &fields())
-            .unwrap();
+        assert!(
+            runner
+                .run(Kind::WorkspaceRemove, Phase::Post, &fields())
+                .is_none()
+        );
+        assert!(
+            runner
+                .run(Kind::WorkspaceAdd, Phase::Pre, &fields())
+                .is_none()
+        );
         assert!(log.borrow().is_empty());
     }
 
@@ -831,7 +1006,9 @@ mod tests {
         let (runner, log) = failing(parse(r#"{"workspace_add_pre":"false"}"#));
         let err = runner
             .run(Kind::WorkspaceAdd, Phase::Pre, &fields())
-            .unwrap_err();
+            .unwrap()
+            .failure()
+            .unwrap();
         assert_eq!(log.borrow().as_slice(), ["false"]);
         assert!(
             matches!(&err, Error::HookFailed { event, .. } if event == "workspace_add_pre"),
@@ -848,7 +1025,9 @@ mod tests {
         let (runner, log) = failing(parse(r#"{"workspace_remove_post":"false"}"#));
         let err = runner
             .run(Kind::WorkspaceRemove, Phase::Post, &fields())
-            .unwrap_err();
+            .unwrap()
+            .failure()
+            .unwrap();
         assert_eq!(log.borrow().as_slice(), ["false"]);
         assert!(
             matches!(&err, Error::HookFailed { event, .. } if event == "workspace_remove_post"),
@@ -865,8 +1044,17 @@ mod tests {
             (Kind::WorkspaceRemove, fields().workspace("a")),
             (Kind::WorkspaceReparent, fields().workspace("b")),
         ];
-        let err = run_post_hooks(&runner, &pending).unwrap_err();
+        let mut reports = HookReports::default();
+        let err = reports.run_post(&runner, &pending).unwrap_err();
         assert_eq!(log.borrow().as_slice(), ["rm a", "mv b"]);
+        assert_eq!(
+            reports
+                .post_hooks
+                .iter()
+                .map(|report| report.workspace.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("a"), Some("b")],
+        );
         assert!(
             matches!(&err, Error::HooksFailed { events } if events.len() == 2),
             "unclear error: {err}"
@@ -882,7 +1070,10 @@ mod tests {
             (Kind::WorkspaceRemove, fields().workspace("a")),
             (Kind::WorkspaceReparent, fields().workspace("b")),
         ];
-        let err = run_post_hooks(&runner, &pending).unwrap_err().to_string();
+        let err = HookReports::default()
+            .run_post(&runner, &pending)
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("workspace_remove_post") && err.contains("workspace_reparent_post"),
             "unclear error: {err}"
@@ -898,49 +1089,40 @@ mod tests {
             (Kind::WorkspaceRemove, fields().workspace("a")),
             (Kind::WorkspaceReparent, fields().workspace("b")),
         ];
-        run_post_hooks(&runner, &pending).unwrap();
+        HookReports::default().run_post(&runner, &pending).unwrap();
         assert_eq!(log.borrow().as_slice(), ["rm a", "mv b"]);
     }
 
     #[test]
-    fn shell_script_keeps_stdout_in_text_mode() {
-        assert_eq!(shell_script("echo hi", Stdout::Inherit), "echo hi");
+    fn pre_hooks_keep_the_reports_through_the_first_failure() {
+        let (runner, log) = failing(parse(
+            r#"{"workspace_remove_pre":"rm {workspace}","workspace_reparent_pre":"mv {workspace}"}"#,
+        ));
+        let pending = vec![
+            (Kind::WorkspaceRemove, fields().workspace("a")),
+            (Kind::WorkspaceReparent, fields().workspace("b")),
+        ];
+        let mut reports = HookReports::default();
+        assert!(reports.run_pre(&runner, &pending).is_err());
+        assert_eq!(log.borrow().as_slice(), ["rm a"]);
+        assert_eq!(reports.pre_hooks.len(), 1);
+        assert_eq!(reports.pre_hooks[0].workspace.as_deref(), Some("a"));
     }
 
     #[test]
-    fn shell_script_moves_stdout_to_stderr_in_json_mode() {
-        assert_eq!(
-            shell_script("echo hi", Stdout::Diagnostic),
-            "exec 1>&2\necho hi"
-        );
-    }
-
-    #[test]
-    fn shell_script_puts_the_redirect_on_its_own_line() {
-        let script = shell_script("# a comment", Stdout::Diagnostic);
-        assert_eq!(script.lines().next(), Some("exec 1>&2"));
-        assert_eq!(script.lines().nth(1), Some("# a comment"));
-    }
-
-    #[test]
-    fn shell_exec_reports_the_status_of_a_command_in_both_modes() {
+    fn shell_exec_captures_stderr_separately_from_the_exit_status() {
         for stdout in [Stdout::Inherit, Stdout::Diagnostic] {
-            shell_exec("true", &[], stdout, None).unwrap();
-            let err = shell_exec("exit 3", &[], stdout, None).unwrap_err();
-            assert_eq!(err, "exit 3: exit 3");
-        }
-    }
-
-    #[test]
-    fn shell_exec_runs_a_command_that_writes_to_stdout_in_json_mode() {
-        shell_exec("echo hi", &[], Stdout::Diagnostic, None).unwrap();
-    }
-
-    #[test]
-    fn shell_exec_passes_the_environment_in_both_modes() {
-        for stdout in [Stdout::Inherit, Stdout::Diagnostic] {
-            let env = vec![("HOOK_TEST".to_string(), "1".to_string())];
-            shell_exec("test \"$HOOK_TEST\" = 1", &env, stdout, None).unwrap();
+            let env = vec![("HOOK_TEST".to_string(), "hook diagnostic".to_string())];
+            for code in [0, 3] {
+                let command = format!("printf '%s' \"$HOOK_TEST\" >&2; exit {code}");
+                let execution = shell_exec(&command, &env, stdout, None, None);
+                match execution.status {
+                    HookStatus::Succeeded => assert_eq!(code, 0),
+                    HookStatus::Exited { code: actual } => assert_eq!(actual, code),
+                    other => panic!("unexpected status: {other:?}"),
+                }
+                assert_eq!(execution.stderr, env[0].1);
+            }
         }
     }
 }

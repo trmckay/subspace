@@ -20,6 +20,16 @@ pub enum Error {
     #[error("project already exists: {0}")]
     ProjectExists(String),
 
+    /// Project creation failed and could not remove every directory it created.
+    #[error("{source}\nproject cleanup failed: {}", .failures.iter().map(|(path, error)| format!("{}: {error}", path.display())).collect::<Vec<_>>().join(", "))]
+    ProjectCreationRollback {
+        /// The original creation failure.
+        #[source]
+        source: Box<Error>,
+        /// Each directory that could not be removed and its cleanup error.
+        failures: Vec<(PathBuf, std::io::Error)>,
+    },
+
     /// The named workspace does not exist.
     #[error("workspace not found: {0}")]
     WorkspaceNotFound(String),
@@ -35,6 +45,16 @@ pub enum Error {
     /// The path is not a git worktree.
     #[error("not a git worktree: {0}")]
     NotAWorktree(String),
+
+    /// Git could not remove a workspace's worktree.
+    #[error("failed to remove {workspace}: {source}")]
+    RemoveWorktree {
+        /// The qualified name of the workspace.
+        workspace: String,
+        /// The underlying failure.
+        #[source]
+        source: Box<Error>,
+    },
 
     /// An unrecognized sigil was provided.
     #[error("unknown sigil: {0}")]
@@ -106,6 +126,10 @@ pub enum Error {
     #[error("no default workspace set for {0}")]
     NoDefaultWorkspace(String),
 
+    /// The workspace is a root and has no parent.
+    #[error("{0} has no parent workspace")]
+    NoParentWorkspace(String),
+
     /// Attempted to remove the default workspace.
     #[error("cannot remove the default workspace")]
     IsDefaultWorkspace,
@@ -169,9 +193,8 @@ pub enum Error {
         message: String,
     },
 
-    /// More than one `_post` hook ran for one mutation, and at least one failed. Every hook still
-    /// ran, because the change had already landed by the time any of them started, so this lists
-    /// each failure instead of naming only the first.
+    /// One or more post-hooks failed after the change landed.
+    /// The operation still ran all its post-hooks and reports each failure.
     #[error("post hooks failed, and the change stays{}", format_hook_failures(.events))]
     HooksFailed {
         /// The message of each hook that failed, in the order it ran.

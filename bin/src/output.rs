@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 
 use serde::Serialize;
-use subspace::client::Verbosity;
+use subspace::{client::Verbosity, operation::OperationResult};
 
 /// The output router of one invocation. It owns three streams: reports that the command produces,
 /// diagnostics for the human reader, and the machine document. Text mode writes reports to stdout.
@@ -110,6 +110,37 @@ impl<R: Write, D: Write, M: Write> Channel<R, D, M> {
         writeln!(self.machine, "{text}")?;
         self.emitted = true;
         Ok(())
+    }
+
+    /// Writes the operation's result, or the error document with any result earned before failure.
+    pub fn operation_result<T: Serialize, E: std::fmt::Display>(
+        &mut self,
+        result: OperationResult<T, E>,
+    ) -> anyhow::Result<()> {
+        match result {
+            Ok(report) => self.success(&report),
+            Err(error) => {
+                #[derive(Serialize)]
+                struct Details<'a, T> {
+                    result: &'a T,
+                }
+                let details = if self.json {
+                    error
+                        .result
+                        .as_deref()
+                        .map(|result| serde_json::to_value(Details { result }))
+                        .transpose()?
+                } else {
+                    None
+                };
+                self.failure_with_details_value(
+                    error.failure.code(),
+                    &format!("{:#}", error.failure),
+                    details,
+                );
+                Ok(())
+            }
+        }
     }
 
     /// Reports a failed invocation. JSON mode writes the one error document to stdout. Text mode
