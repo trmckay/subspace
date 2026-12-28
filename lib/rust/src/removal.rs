@@ -5,7 +5,8 @@ use crate::{
     hook::{HookReports, HookRunner, removal_hooks},
     metadata::ProjectMeta,
     operation::{Failure, OperationError, results::ParentChange},
-    workspace::{Workspace, plan_reparents},
+    project::ProjectLock,
+    workspace::{ReparentPlan, Workspace, plan_reparents},
 };
 
 /// Options for standalone workspace removal.
@@ -132,48 +133,19 @@ pub fn remove_workspace<E>(
             workspace: target.full_name(),
             source: Box::new(source),
         };
-        let wt = target.worktree().map_err(worktree_error)?;
-        let branch = wt.get_branch();
-        wt.remove_worktree(&lock, options.force)
-            .map_err(worktree_error)?;
-        let removed = report.removed.insert(RemovedWorkspace {
-            workspace: target.name().to_string(),
-            path: target.path().display().to_string(),
-            branch,
-            deleted_branch: None,
-        });
+        let removed = report
+            .removed
+            .insert(remove_worktree(target, &lock, options.force).map_err(worktree_error)?);
 
         let cleanup = || {
-            project.metadata().update(&lock, |meta| {
-                plan.apply(meta);
-                meta.workspaces.remove(target.name());
-                Ok(())
-            })?;
+            report.reparented = remove_metadata(target, &lock, plan)?;
             report.metadata_updated = true;
-            report
-                .reparented
-                .extend(plan.reparented().map(|(child, parent)| ParentChange {
-                    workspace: child.to_string(),
-                    parent: parent.map(str::to_string),
-                }));
 
-            if options.delete_branch
-                && let Some(branch) = removed.branch.clone()
-            {
-                match project.delete_branch(&lock, &branch) {
-                    Ok(()) => removed.deleted_branch = Some(branch),
-                    Err(error) => warn(BranchDeletionWarning {
-                        workspace: target.clone(),
-                        branch,
-                        error,
-                    }),
-                }
+            if options.delete_branch {
+                removed.deleted_branch =
+                    delete_branch(target, &lock, removed.branch.as_deref(), warn);
             }
-            let state = target.state_path();
-            if state.exists() {
-                std::fs::remove_dir_all(&state)?;
-                report.state_removed = true;
-            }
+            report.state_removed = remove_state(target)?;
             Ok(())
         };
         cleanup().map_err(Failure::Cleanup)?;
@@ -188,6 +160,73 @@ pub fn remove_workspace<E>(
         Err(failure) => {
             let has_result = report.removed.is_some() || !report.hooks.is_empty();
             Err(OperationError::new(failure, has_result.then_some(report)).into())
+        }
+    }
+}
+
+pub(crate) fn remove_worktree(
+    target: &Workspace,
+    lock: &ProjectLock,
+    force: bool,
+) -> crate::error::Result<RemovedWorkspace> {
+    let wt = target.worktree()?;
+    let branch = wt.get_branch();
+    wt.remove_worktree(lock, force)?;
+    Ok(RemovedWorkspace {
+        workspace: target.name().to_string(),
+        path: target.path().display().to_string(),
+        branch,
+        deleted_branch: None,
+    })
+}
+
+pub(crate) fn remove_metadata(
+    target: &Workspace,
+    lock: &ProjectLock,
+    plan: ReparentPlan,
+) -> crate::error::Result<Vec<ParentChange>> {
+    target.project().metadata().update(lock, |meta| {
+        if meta.default.as_deref() == Some(target.name()) {
+            return Err(Error::IsDefaultWorkspace);
+        }
+        plan.apply(meta);
+        meta.workspaces.remove(target.name());
+        Ok(())
+    })?;
+    Ok(plan
+        .reparented()
+        .map(|(child, parent)| ParentChange {
+            workspace: child.to_string(),
+            parent: parent.map(str::to_string),
+        })
+        .collect())
+}
+
+pub(crate) fn remove_state(target: &Workspace) -> crate::error::Result<bool> {
+    let state = target.state_path();
+    if !state.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_dir_all(&state)?;
+    Ok(true)
+}
+
+pub(crate) fn delete_branch(
+    target: &Workspace,
+    lock: &ProjectLock,
+    branch: Option<&str>,
+    warn: impl FnOnce(BranchDeletionWarning),
+) -> Option<String> {
+    let branch = branch?;
+    match target.project().delete_branch(lock, branch) {
+        Ok(()) => Some(branch.to_string()),
+        Err(error) => {
+            warn(BranchDeletionWarning {
+                workspace: target.clone(),
+                branch: branch.to_string(),
+                error,
+            });
+            None
         }
     }
 }

@@ -38,6 +38,57 @@ pub enum Error {
     #[error("workspace already exists: {0}")]
     WorkspaceExists(String),
 
+    /// Creation needs a Git start point or a workspace to start from.
+    #[error(
+        "no start ref given, and not inside a workspace\npass a ref to start from: a branch, a tag, or a SHA"
+    )]
+    NoCreationStart,
+
+    /// There is no parent or clone source to copy working-tree changes from.
+    #[error("working-tree flags require a source workspace")]
+    CreationChangesWithoutSource,
+
+    /// Parent insertion chooses its own start point.
+    #[error("cannot set a start point when inserting a parent workspace")]
+    CreationExplicitStartForParentInsertion,
+
+    /// A detached checkout cannot also select a branch.
+    #[error("cannot select a branch for a detached checkout")]
+    CreationBranchWithDetach,
+
+    /// Creation would use an existing branch at a different commit.
+    #[error("branch '{0}' already exists at a different commit")]
+    CreationBranchMismatch(String),
+
+    /// The caller declined to use the existing branch.
+    #[error("did not use existing branch '{0}'")]
+    CreationBranchDeclined(String),
+
+    /// The branch changed before creation took the project lock.
+    #[error("branch '{0}' changed since the add was planned\nrun it again")]
+    CreationBranchChanged(String),
+
+    /// The child or its former parent changed before parent insertion.
+    #[error("workspace changed since the add was planned\nrun it again")]
+    CreationParentChanged,
+
+    /// The clone source changed before creation took the project lock.
+    #[error("source workspace changed since the clone was planned\nrun it again")]
+    CreationCloneChanged,
+
+    /// The clone start point does not reach the source's fork point.
+    #[error("clone start point is before the source fork point")]
+    CloneStartBeforeFork,
+
+    /// The start point and the parent share no history.
+    #[error("start point '{start}' shares no history with parent workspace '{parent}'")]
+    CreationUnrelatedStart {
+        /// The Git start point.
+        start: String,
+        /// The parent workspace.
+        parent: String,
+    },
+
     /// The destination workspace already has a state directory.
     #[error("workspace state directory already exists: {}", .0.display())]
     WorkspaceStateExists(PathBuf),
@@ -55,6 +106,50 @@ pub enum Error {
         #[source]
         source: Box<Error>,
     },
+
+    /// Source and destination are the same workspace.
+    #[error("source and base resolve to the same workspace")]
+    MergeSameWorkspace,
+
+    /// A merge using a fork point requires the source to have a parent.
+    #[error("source has no parent; use --all")]
+    MergeSourceWithoutParent,
+
+    /// Removal would discard source changes that the merge did not select.
+    #[error("--remove requires flags for every uncommitted source change")]
+    MergeRemovalUnselectedChanges,
+
+    /// A non-squash merge cannot transfer tracked changes into a staged index.
+    #[error("working-tree merge requires an unstaged destination index")]
+    MergeDestinationStaged,
+
+    /// A Git command exited unsuccessfully during a merge.
+    #[error("git exited with status {status}", status = .status.code().map_or_else(|| "signal".to_string(), |code| code.to_string()))]
+    MergeGitExit {
+        /// The status Git returned.
+        status: std::process::ExitStatus,
+        /// The diagnostic output Git returned.
+        stderr: String,
+    },
+
+    /// Recovery state already exists for this workspace.
+    #[error(
+        "unfinished {operation} for workspace {workspace}; use {operation} --continue or --abort"
+    )]
+    UnfinishedIntegration {
+        /// The operation to continue or abort.
+        operation: &'static str,
+        /// The workspace with recovery state.
+        workspace: String,
+    },
+
+    /// The stored integration mode is not recognized.
+    #[error("invalid stored integration mode")]
+    InvalidIntegrationMode,
+
+    /// Destination changes could not be reapplied from their stash.
+    #[error("could not restore destination changes; saved stash: {0}")]
+    DestinationStashRestore(String),
 
     /// An unrecognized sigil was provided.
     #[error("unknown sigil: {0}")]

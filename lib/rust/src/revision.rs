@@ -147,12 +147,19 @@ pub enum StartPoint {
     Commit(Sha),
 }
 
+impl StartPoint {
+    /// Returns the commit at the start point.
+    pub fn commit(&self) -> Sha {
+        match self {
+            Self::Branch(branch) | Self::RemoteBranch(branch) => branch.sha,
+            Self::Commit(sha) => *sha,
+        }
+    }
+}
+
 impl Revision for StartPoint {
     fn sha(&self) -> String {
-        match self {
-            StartPoint::Branch(branch) | StartPoint::RemoteBranch(branch) => branch.sha(),
-            StartPoint::Commit(sha) => sha.sha(),
-        }
+        self.commit().sha()
     }
 }
 

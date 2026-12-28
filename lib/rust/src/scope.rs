@@ -58,9 +58,7 @@ pub enum Scope {
 pub struct Context {
     /// Where the operation applies.
     pub scope: Scope,
-    /// Where the command was issued from, for argument parsing. `None` when CWD is outside any
-    /// workspace. Private so reads go through [`Context::origin`], which runs the cross-project
-    /// check lazily (see [`origin_in_project`]).
+    /// Where the command was issued from, or `None` when CWD is outside any workspace.
     origin: Option<Workspace>,
 }
 
@@ -108,6 +106,12 @@ impl Context {
     /// workspace. See [`origin_in_project`] for the cross-project check this applies.
     pub fn origin(&self) -> Result<Option<&Workspace>> {
         origin_in_project(self.origin.as_ref(), self.scope.project())
+    }
+
+    /// Returns the invocation workspace without checking its project. Use this when an operation
+    /// will check the project only if it needs to fall back to the invocation workspace.
+    pub fn invocation_workspace(&self) -> Option<&Workspace> {
+        self.origin.as_ref()
     }
 
     /// Returns the origin workspace. Fails when the command was issued outside any workspace or

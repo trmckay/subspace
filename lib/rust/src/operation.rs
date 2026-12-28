@@ -3,6 +3,9 @@ use crate::{
     hook::{Fields, HookReports, HookRunner, Kind, Phase},
 };
 
+/// Shared integration state and recovery helpers.
+pub mod integration;
+
 /// Typed effects returned by operation previews.
 pub mod preview;
 
@@ -17,6 +20,9 @@ pub mod results;
 
 /// Project and workspace setting operations.
 pub mod setting;
+
+/// Workspace creation and merge operations.
+pub mod workspace;
 
 /// The stage that prevented an operation from succeeding.
 #[derive(Debug, thiserror::Error)]

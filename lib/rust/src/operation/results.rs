@@ -179,7 +179,7 @@ pub struct ProjectCreationResult<'a> {
 /// The machine result of `add` and `branch`. The branch is null for a detached checkout. The parent
 /// is null for a root workspace. The reparented list holds the child that `--parent-of` moves onto
 /// the new workspace, and is empty otherwise.
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct WorkspaceCreationResult<'a> {
     /// The project name.
     pub project: &'a str,
@@ -266,7 +266,7 @@ pub struct ParentChange {
 /// for a detached worktree. The deleted_branch is the branch that the removal deleted, and is null
 /// when it deleted none. The reparented list holds each child that moved onto the parent of the
 /// source.
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct MergeSourceRemoval {
     /// The workspace name.
     pub workspace: String,
@@ -283,7 +283,7 @@ pub struct MergeSourceRemoval {
 /// The machine result of `merge`. The commits are the revisions that the merge replayed, in replay
 /// order, and the list is empty when the source carries none. The removed field holds the removal
 /// of the source workspace, and is null when the merge kept it.
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct MergeResult<'a> {
     /// The project name.
     pub project: &'a str,

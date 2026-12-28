@@ -647,43 +647,28 @@ impl Worktree {
     }
 
     /// Cherry-picks a sequence of commits onto the current branch.
-    pub fn cherry_pick_commits(
+    pub fn pick_commits(
         &self,
         _lock: &ProjectLock,
         commits: &[impl Revision],
-        settings: ClientSettings,
-    ) -> Result<()> {
-        let shas: Vec<String> = commits.iter().map(|c| c.sha()).collect();
-        let args: Vec<&str> = ["cherry-pick", "--keep-redundant-commits", "-m", "1"]
-            .into_iter()
-            .chain(shas.iter().map(String::as_str))
-            .collect();
-        git_run_inherit(&self.path, &args, settings)
-    }
-
-    /// Cherry-picks a sequence of commits onto the current branch and captures stdout. Inherits
-    /// stdin and stderr, so conflict prompts and diagnostics still reach the human streams.
-    pub fn cherry_pick_commits_captured(
-        &self,
-        _lock: &ProjectLock,
-        commits: &[impl Revision],
+        io: GitIo,
     ) -> Result<CapturedGit> {
         let shas: Vec<String> = commits.iter().map(|c| c.sha()).collect();
-        let args: Vec<&str> = ["cherry-pick", "--keep-redundant-commits", "-m", "1"]
+        let args = ["cherry-pick", "--keep-redundant-commits", "-m", "1"]
             .into_iter()
-            .chain(shas.iter().map(String::as_str))
-            .collect();
-        git_run_capture(&self.path, &args)
+            .chain(shas.iter().map(String::as_str));
+        git_run_with_io(&self.path, args, io)
     }
 
     /// Stages a sequence of commits without creating commits.
-    pub fn stage_commits_captured(
+    pub fn stage_commits(
         &self,
         _lock: &ProjectLock,
         commits: &[impl Revision],
+        io: GitIo,
     ) -> Result<CapturedGit> {
         let shas: Vec<String> = commits.iter().map(|c| c.sha()).collect();
-        git_run_capture(
+        git_run_with_io(
             &self.path,
             [
                 "cherry-pick",
@@ -694,6 +679,7 @@ impl Worktree {
             ]
             .into_iter()
             .chain(shas.iter().map(String::as_str)),
+            io,
         )
     }
 
@@ -742,17 +728,22 @@ impl Worktree {
     }
 
     /// Stages all tracked and untracked changes in this worktree.
-    pub fn stage_all_captured(&self, _lock: &ProjectLock) -> Result<CapturedGit> {
-        git_run_capture(&self.path, ["add", "--all"])
+    pub fn stage_all(&self, _lock: &ProjectLock, io: GitIo) -> Result<CapturedGit> {
+        git_run_with_io(&self.path, ["add", "--all"], io)
     }
 
     /// Saves destination changes, including untracked files, before a squash merge.
-    pub fn stash_destination(&self, _lock: &ProjectLock) -> Result<Option<String>> {
+    pub fn stash_destination(
+        &self,
+        _lock: &ProjectLock,
+        io: GitIo,
+        diagnostic: impl FnOnce(&str),
+    ) -> Result<Option<String>> {
         let status = self.status()?;
         if status.index.is_empty() && status.worktree.is_empty() {
             return Ok(None);
         }
-        let run = git_run_capture(
+        let run = git_run_with_io(
             &self.path,
             [
                 "stash",
@@ -761,7 +752,9 @@ impl Worktree {
                 "-m",
                 "subspace merge destination",
             ],
+            io,
         )?;
+        diagnostic(&run.stderr);
         if !run.status.success() {
             return Err(crate::error::Error::Command(
                 "could not save destination changes".into(),
@@ -783,8 +776,13 @@ impl Worktree {
     }
 
     /// Restores saved destination changes without staging them.
-    pub fn apply_destination_stash(&self, _lock: &ProjectLock, sha: &str) -> Result<CapturedGit> {
-        git_run_capture(&self.path, ["stash", "apply", sha])
+    pub fn apply_destination_stash(
+        &self,
+        _lock: &ProjectLock,
+        sha: &str,
+        io: GitIo,
+    ) -> Result<CapturedGit> {
+        git_run_with_io(&self.path, ["stash", "apply", sha], io)
     }
 
     /// Removes the saved stash only when it is still the newest stash.
@@ -834,14 +832,14 @@ impl Worktree {
         git_run_inherit(&self.path, ["commit", "-m", message], settings)
     }
 
-    /// Creates a commit with the given message and captures stdout. Inherits stdin and stderr, so
-    /// conflict prompts and diagnostics still reach the human streams.
-    pub fn create_commit_captured(
+    /// Creates a commit with the given message, even if the index is empty.
+    pub fn commit_allow_empty(
         &self,
         _lock: &ProjectLock,
         message: &str,
+        io: GitIo,
     ) -> Result<CapturedGit> {
-        git_run_capture(&self.path, ["commit", "--allow-empty", "-m", message])
+        git_run_with_io(&self.path, ["commit", "--allow-empty", "-m", message], io)
     }
 
     /// Creates a commit with Git's editor and sends its output to the terminal.
@@ -1158,10 +1156,27 @@ pub fn rename_worktree(worktree: Worktree, new_path: &Path) -> Result<Worktree> 
         .ok_or_else(|| crate::error::Error::NotAWorktree(new_path.to_string_lossy().into_owned()))
 }
 
-/// The stdout and process status of one captured git command.
+/// The stream routing for a Git subprocess.
+#[derive(Debug, Default, Clone, Copy)]
+pub enum GitIo {
+    /// Close stdin and capture both output streams.
+    #[default]
+    Capture,
+    /// Capture stdout and inherit stdin and stderr.
+    CaptureStdout,
+    /// Inherit all streams, with the option to discard stdout.
+    Inherit {
+        /// Discard stdout rather than inheriting it.
+        quiet: bool,
+    },
+}
+
+/// The captured output and process status of one Git command.
 pub struct CapturedGit {
-    /// The normal output of the command.
+    /// The normal output, or an empty string when stdout was not captured.
     pub stdout: String,
+    /// The diagnostic output, or an empty string when stderr was inherited.
+    pub stderr: String,
     /// The process status of the command.
     pub status: std::process::ExitStatus,
 }
@@ -1210,15 +1225,36 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let output = git_command()
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .stdin(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .output()?;
+    git_run_with_io(cwd, args, GitIo::CaptureStdout)
+}
+
+fn git_run_with_io<I, S>(cwd: &Path, args: I, io: GitIo) -> Result<CapturedGit>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut command = git_command();
+    command.arg("-C").arg(cwd).args(args);
+    match io {
+        GitIo::Capture => (),
+        GitIo::CaptureStdout => {
+            command.stdin(Stdio::inherit()).stderr(Stdio::inherit());
+        }
+        GitIo::Inherit { quiet } => {
+            command
+                .stdin(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .stdout(if quiet {
+                    Stdio::null()
+                } else {
+                    Stdio::inherit()
+                });
+        }
+    }
+    let output = command.output()?;
     Ok(CapturedGit {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         status: output.status,
     })
 }
