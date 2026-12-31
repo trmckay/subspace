@@ -205,6 +205,16 @@ mod tests {
         commit(&main, "a\n", "initial");
         git(&main, &["worktree", "add", "-q", "-b", "other", "../other"]);
         commit(&worktrees.join("other"), "other\n", "other work");
+        let lock = project.lock("test").unwrap();
+        project
+            .metadata()
+            .update(&lock, |meta| {
+                for name in ["main", "other"] {
+                    meta.workspaces.insert(name.to_string(), Default::default());
+                }
+                Ok(())
+            })
+            .unwrap();
         project
     }
 

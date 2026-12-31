@@ -83,10 +83,28 @@ impl Worktree {
     /// Opens the git repository at `path`. Returns `None` when the path is not a valid git
     /// worktree.
     pub fn get(path: &Path) -> Option<Worktree> {
-        Repository::open(path).ok().map(|repo| Worktree {
+        let repo = Repository::open(path).ok()?;
+        let workdir = repo.workdir()?.canonicalize().ok()?;
+        if path.canonicalize().ok()? != workdir {
+            return None;
+        }
+        if repo.is_worktree() {
+            let backlink = std::fs::read_to_string(repo.path().join("gitdir")).ok()?;
+            if repo.path().join(backlink.trim()).canonicalize().ok()?
+                != workdir.join(".git").canonicalize().ok()?
+            {
+                return None;
+            }
+        }
+        Some(Worktree {
             path: path.to_path_buf(),
             repo,
         })
+    }
+
+    /// Returns the canonical directory shared by this repository's worktrees.
+    pub(crate) fn common_dir(&self) -> Result<PathBuf> {
+        Ok(self.repo.commondir().canonicalize()?)
     }
 
     /// Initializes a fresh repository at `path` with no commits and returns the worktree. HEAD
@@ -409,9 +427,45 @@ impl Worktree {
         git_run(&self.path, ["worktree", "prune"])
     }
 
-    /// Whether the repository holds an administrative entry for a linked worktree named `name`.
-    pub fn has_worktree_link(&self, name: &str) -> bool {
-        self.repo.commondir().join("worktrees").join(name).is_dir()
+    /// Finds the Git administrative entry for a checkout's broken link, without trusting the link
+    /// to name a worktree in this repository.
+    pub(crate) fn broken_link_entry(&self, path: &Path) -> Option<(PathBuf, bool)> {
+        let marker = path.join(".git");
+        let text = std::fs::read_to_string(&marker).ok()?;
+        let gitdir = Path::new(text.strip_prefix("gitdir:")?.trim());
+        if gitdir.parent()?.file_name()? != "worktrees" {
+            return None;
+        }
+        let entry = gitdir.file_name()?;
+        let admin = self.repo.commondir().join("worktrees").join(entry);
+        if admin.is_dir() {
+            let backlink = std::fs::read_to_string(admin.join("gitdir")).ok()?;
+            let backlink = admin.join(backlink.trim());
+            let same_path = backlink.canonicalize().ok() == Some(marker.canonicalize().ok()?);
+            if same_path
+                || (self.moved_link(gitdir, entry)
+                    && !backlink.exists()
+                    && !path.join(gitdir).exists()
+                    && backlink
+                        .ends_with(Path::new("worktrees").join(path.file_name()?).join(".git")))
+            {
+                return Some((admin, true));
+            }
+        } else if self.moved_link(gitdir, entry) {
+            return Some((admin, false));
+        }
+        None
+    }
+
+    fn moved_link(&self, gitdir: &Path, entry: &OsStr) -> bool {
+        self.path.file_name().is_some_and(|main| {
+            gitdir.ends_with(
+                Path::new("worktrees")
+                    .join(main)
+                    .join(".git/worktrees")
+                    .join(entry),
+            )
+        })
     }
 
     /// Whether a local branch named `name` exists.
@@ -441,15 +495,16 @@ impl Worktree {
     }
 
     /// Recreates the deleted administrative entry for the linked worktree at `path`, points its
-    /// HEAD at `branch`, and links `<path>/.git` back to it. The entry is named after the path's
-    /// final component, as `git worktree add` names a fresh one. The entry's index was deleted with
-    /// it, so the index is rebuilt from HEAD, which leaves the working tree untouched.
+    /// HEAD at `branch`, and links `<path>/.git` back to it. It keeps the entry name from the broken
+    /// link. The entry's deleted index is rebuilt from HEAD, leaving the working tree untouched.
     pub fn relink_worktree(&self, _lock: &ProjectLock, path: &Path, branch: &str) -> Result<()> {
-        let name = path.file_name().ok_or_else(|| {
-            crate::error::Error::NotAWorktree(path.to_string_lossy().into_owned())
-        })?;
-        let admin = self.repo.commondir().join("worktrees").join(name);
-        std::fs::create_dir_all(&admin)?;
+        let Some((admin, false)) = self.broken_link_entry(path) else {
+            return Err(crate::error::Error::NotAWorktree(
+                path.to_string_lossy().into_owned(),
+            ));
+        };
+        std::fs::create_dir_all(self.repo.commondir().join("worktrees"))?;
+        std::fs::create_dir(&admin)?;
         std::fs::write(
             admin.join("gitdir"),
             format!("{}\n", path.join(".git").display()),
@@ -1134,18 +1189,6 @@ pub fn clone_repo(cwd: &Path, remote: &str, dest: &Path) -> Result<Worktree> {
     )?;
     Worktree::get(dest)
         .ok_or_else(|| crate::error::Error::NotAWorktree(dest.to_string_lossy().into_owned()))
-}
-
-/// Returns the administrative entry name recorded in the `.git` file of the linked worktree at
-/// `path`: the final component of its `gitdir:` line. `None` when the file is missing, is a
-/// directory, or holds no such line. Git names the entry when the worktree is added and a directory
-/// rename leaves it behind, so the entry name and the directory name can diverge.
-pub fn linked_entry_name(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path.join(".git")).ok()?;
-    let gitdir = text.strip_prefix("gitdir:")?.trim();
-    Path::new(gitdir)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
 }
 
 /// Moves a worktree to a new path and returns the relocated worktree.

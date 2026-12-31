@@ -44,7 +44,7 @@ pub enum Error {
     #[error("cycle detected in parent chain at: {0}")]
     CycleDetected(String),
 
-    /// A workspace names a parent that does not exist on disk.
+    /// A workspace names an unregistered parent.
     #[error("workspace '{workspace}' references a missing parent: {parent}")]
     DanglingParent {
         /// The workspace carrying the dangling parent reference.
@@ -137,6 +137,23 @@ pub enum Error {
     /// No usable worktree exists in the project.
     #[error("no valid worktree found in project: {0}")]
     NoWorktree(String),
+
+    /// More than one registered path holds a standalone Git repository.
+    #[error("multiple Git repositories found in project: {0}")]
+    ConflictingWorktrees(String),
+
+    /// The checkout belongs to a different repository than the project.
+    #[error("checkout belongs to a different Git repository: {0}")]
+    WrongRepository(String),
+
+    /// The checkout is not on the recorded branch.
+    #[error("workspace '{workspace}' is not on its recorded branch: {branch}")]
+    CheckoutBranchMismatch {
+        /// The workspace with the mismatched checkout.
+        workspace: String,
+        /// The recorded branch.
+        branch: String,
+    },
 
     /// The metadata records no branch for the workspace.
     #[error("no branch recorded for workspace: {0}")]

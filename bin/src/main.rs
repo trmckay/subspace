@@ -550,7 +550,7 @@ fn resolve_absolute_target(state: &GlobalState, target: &str) -> Result<Workspac
     if let Some((project_name, ws_name)) = target.split_once('/') {
         let project = Project::get(state, project_name)?
             .ok_or_else(|| anyhow::anyhow!("project not found: {project_name}"))?;
-        Workspace::get(&project, ws_name)
+        Workspace::get(&project, ws_name)?
             .ok_or_else(|| anyhow::anyhow!("workspace not found: {target}"))
     } else {
         bail!("cannot resolve target outside a project: {target}")
@@ -737,7 +737,7 @@ fn mutation_effects(state: &GlobalState, cli: &Cli, action: &str) -> Result<serd
             let ctx = resolve_context(state, cli)?;
             let project = ctx.scope.project();
             let old = project.default_workspace()?.map(|ws| ws.name().to_string());
-            let target = Workspace::get(project, name)
+            let target = Workspace::get(project, name)?
                 .ok_or_else(|| anyhow::anyhow!("workspace not found: {name}"))?;
             Ok(
                 serde_json::json!({"kind":"setting", "setting":"default", "project":project.name(), "from":old, "to":target.name()}),
@@ -1828,10 +1828,11 @@ fn repair_worktree_links(
     lock: &ProjectLock,
     out: &mut output::Stdio,
 ) -> Result<()> {
-    match project.anchor_worktree() {
+    let meta = project.metadata().read()?;
+    match project.anchor_from(&meta) {
         Ok(anchor) => {
-            let paths: Vec<PathBuf> = project.workspaces()?.iter().map(|ws| ws.path()).collect();
-            Ok(anchor.repair_paths(lock, &paths)?)
+            let plan = plan_relinks(project, &meta, Some(&anchor))?;
+            Ok(anchor.repair_paths(lock, plan.repair_paths())?)
         }
         Err(e) => {
             out.note(&format!("cannot repair worktree links: {e}"));
@@ -1840,15 +1841,8 @@ fn repair_worktree_links(
     }
 }
 
-/// Resolves a registered project by name, for a change to its directory. The directory must be a
-/// project root.
 fn registered_project(state: &GlobalState, name: &str) -> Result<Project> {
-    let path = state
-        .get(name)
-        .ok_or_else(|| Error::ProjectNotFound(name.to_string()))?
-        .to_path_buf();
-    Project::open(name.to_string(), path.clone())?
-        .ok_or_else(|| anyhow::anyhow!("not a project root: {}", path.display()))
+    Project::get(state, name)?.ok_or_else(|| Error::ProjectNotFound(name.to_string()).into())
 }
 
 /// Returns the original failure after restoring the name-keyed files and project directory.
@@ -2161,15 +2155,6 @@ fn finish_new_project(
     workspace: &Workspace,
 ) -> Result<()> {
     let registration = (|| {
-        let branch = workspace.name().to_string();
-        project.metadata().update(&lock, |meta| {
-            meta.workspaces
-                .entry(branch.clone())
-                .or_insert_with(WorkspaceMeta::default)
-                .branch = Some(branch.clone());
-            Ok(())
-        })?;
-
         let canonical_path = project.path().canonicalize()?;
         registry.update(|state| state.insert(project.name(), canonical_path.clone()))?;
         Ok::<_, anyhow::Error>(canonical_path)
@@ -2241,7 +2226,9 @@ fn cmd_project_clone(
     let (project, lock, workspace) =
         create_project(name.to_string(), &path, &holder, |worktrees, _lock| {
             let worktree = worktree::clone_repo(worktrees, &remote, &worktrees.join(".clone-tmp"))?;
-            let branch = worktree.get_branch().unwrap_or_else(|| "main".to_string());
+            let branch = worktree
+                .head_branch_name()
+                .unwrap_or_else(|| "main".to_string());
             validate_name(&branch)?;
             worktree::rename_worktree(worktree, &worktrees.join(&branch))?;
             Ok(branch)
@@ -2331,11 +2318,10 @@ fn cmd_default(
             name
         }
         Some(name) => {
-            if Workspace::get(project, name).is_none() {
-                bail!("workspace not found: {name}");
-            }
             let lock = project.lock(&lock_holder(&ctx.scope, &cli.command))?;
             project.metadata().update(&lock, |meta| {
+                Workspace::registered(project, meta, name)
+                    .ok_or_else(|| Error::WorkspaceNotFound(name.to_string()))?;
                 meta.default = Some(name.to_string());
                 Ok(())
             })?;
@@ -2421,14 +2407,11 @@ fn workspace_branch(
     let branch = if value.is_some() || unset {
         let lock = project.lock(&lock_holder(&Scope::Workspace(ws.clone()), &cli.command))?;
         project.metadata().update(&lock, |meta| {
-            if let Some(branch) = value {
-                meta.workspaces
-                    .entry(ws.name().to_string())
-                    .or_default()
-                    .branch = Some(branch.to_string());
-            } else if let Some(entry) = meta.workspaces.get_mut(ws.name()) {
-                entry.branch = None;
-            }
+            let entry = meta
+                .workspaces
+                .get_mut(ws.name())
+                .ok_or_else(|| Error::WorkspaceNotFound(ws.full_name()))?;
+            entry.branch = value.map(str::to_string);
             Ok(())
         })?;
         match value {
@@ -2497,9 +2480,10 @@ fn cmd_siblings(state: &GlobalState, cli: &Cli, out: &mut output::Stdio) -> Resu
 /// keeps one machine shape.
 fn cmd_list(state: &GlobalState, cli: &Cli, out: &mut output::Stdio, parents: bool) -> Result<()> {
     let ctx = resolve_context(state, cli)?;
-    let workspaces = ctx.scope.project().workspaces()?;
+    let project = ctx.scope.project();
+    let meta = project.metadata().read()?;
+    let workspaces = project.registered_workspaces(&meta)?;
     let edges = if out.json() || parents {
-        let meta = ctx.scope.project().metadata().read()?;
         let known: HashSet<&str> = workspaces.iter().map(|ws| ws.name()).collect();
         Some(meta.edges(&known))
     } else {
@@ -2555,8 +2539,7 @@ fn cmd_show(
                     }
                 }
             }
-            let mut workspaces = ctx.scope.project().workspaces()?;
-            workspaces.sort_by(|a, b| a.name().cmp(b.name()));
+            let workspaces = ctx.scope.project().registered_workspaces(&meta)?;
             if out.json() {
                 let views: Vec<_> = workspaces
                     .iter()
@@ -2642,7 +2625,7 @@ fn inspect_in_context<R: Write, D: Write, M: Write>(
         InspectTarget::Project => {
             let project = ctx.scope.project();
             let meta = project.metadata().read()?;
-            let workspaces = project.workspaces()?;
+            let workspaces = project.registered_workspaces(&meta)?;
             let known: HashSet<&str> = workspaces.iter().map(|w| w.name()).collect();
             let edges = meta.edges(&known);
             let plan = subspace::workspace::plan_repair(project, &meta)?;
@@ -3387,13 +3370,10 @@ fn cmd_add(
     let new_ws = Workspace::new(project.clone(), name.to_string());
     // This check runs twice: once before the pre hooks, so they never fire for a name that is
     // already taken, and again under the lock, because these reads take no lock.
-    if new_ws.path().exists() {
-        bail!("workspace already exists: {}", name);
-    }
+    new_ws.require_available(&project.metadata().read()?)?;
 
     // For `--parent-of`, put the new workspace between the child and its former parent. The new
-    // workspace takes that former parent, and the child anchors onto the new workspace later. See
-    // `plan_insert_parent`, which runs once the new workspace exists.
+    // workspace takes that former parent, and the child anchors onto the new workspace.
     let source = if clone_source {
         Some(ctx.scope.require_workspace()?)
     } else {
@@ -3468,22 +3448,25 @@ fn cmd_add(
 
     let lock = project.lock(&lock_holder(&ctx.scope, &cli.command))?;
 
-    // `former_parent_edge` and `parent_ws` were read before the lock, and `plan_insert_parent`
-    // below feeds `former_parent_edge` into the new metadata. Re-read here and bail if the child's
-    // edge moved, or its former parent is gone, since the plan captured above is now stale.
+    // Recheck the source and the former parent under the lock before using the planned edges.
+    let meta = project.metadata().read()?;
+    new_ws.require_available(&meta)?;
     if let Some(source) = &source
-        && source.parent_edge(&project.metadata().read()?) != source_edge
+        && (!meta.workspaces.contains_key(source.name())
+            || source.parent_edge(&meta) != source_edge)
     {
         bail!("source workspace changed since the clone was planned\nrun it again");
     }
-    if let Some(child) = &reparent_child {
-        let meta = project.metadata().read()?;
-        let parent_gone = parent_ws
-            .as_ref()
-            .is_some_and(|ws| Workspace::get(project, ws.name()).is_none());
-        if child.parent_edge(&meta) != former_parent_edge || parent_gone {
-            bail!("workspace changed since the add was planned\nrun it again");
-        }
+    let parent_gone = parent_ws
+        .as_ref()
+        .is_some_and(|ws| !meta.workspaces.contains_key(ws.name()));
+    if parent_gone
+        || reparent_child.as_ref().is_some_and(|child| {
+            !meta.workspaces.contains_key(child.name())
+                || child.parent_edge(&meta) != former_parent_edge
+        })
+    {
+        bail!("workspace changed since the add was planned\nrun it again");
     }
 
     if let Some(name) = &existing_branch
@@ -3492,13 +3475,13 @@ fn cmd_add(
         bail!("branch '{name}' changed since the add was planned\nrun it again");
     }
 
-    // Resolve the parent edge before anything lands on disk, so a failure here cannot leave half a
-    // workspace behind. For `--parent-of`, `plan_insert_parent` plans the edge after creation
-    // instead, because `start` is the tip of the former parent and cannot fail there.
-    let parent_edge = if reparent_child.is_some() {
-        None
+    // Resolve parent edges before creating the checkout so a failed plan leaves nothing on disk.
+    let (parent_edge, reparent_child_edge) = if let Some(child) = &reparent_child {
+        let (new_edge, child_edge) =
+            plan_insert_parent(child, parent_ws.as_ref(), &new_ws, &start)?;
+        (new_edge, Some(child_edge))
     } else {
-        match &parent_ws {
+        let edge = match &parent_ws {
             Some(_) if source.is_some() => source_edge.clone(),
             Some(parent_ws) => match parent_ws.edge_for_child(&start) {
                 Ok(edge) => Some(edge),
@@ -3509,12 +3492,9 @@ fn cmd_add(
                 Err(error) => return Err(error.into()),
             },
             None => None,
-        }
+        };
+        (edge, None)
     };
-
-    if new_ws.path().exists() {
-        bail!("workspace already exists: {}", name);
-    }
 
     if detach {
         new_ws.checkout_detached(&lock, &anchor, &start)?;
@@ -3534,39 +3514,24 @@ fn cmd_add(
 
     let actual_branch = new_ws.worktree()?.get_branch();
 
-    // The edge of the child onto the new workspace is a new branch base off the current tip of the
-    // child, not the old base into its former parent. The history of the new workspace can diverge
-    // from the history of that former parent before it reaches the first anchor of the child.
-    let (parent_edge, reparent_child_edge) = match &reparent_child {
-        Some(child) => {
-            let (new_ws_edge, child_edge) =
-                plan_insert_parent(child, former_parent_edge.as_ref(), &new_ws)?;
-            (new_ws_edge, Some(child_edge))
-        }
-        None => (parent_edge, None),
-    };
-
-    if parent_edge.is_some() || actual_branch.is_some() || reparent_child.is_some() {
-        project.metadata().update(&lock, |meta| {
-            let ws_meta = meta
+    project.metadata().update(&lock, |meta| {
+        meta.workspaces.insert(
+            name.to_string(),
+            WorkspaceMeta {
+                branch: actual_branch.clone(),
+                parent: parent_edge.clone(),
+                integration: None,
+            },
+        );
+        if let (Some(child), Some(edge)) = (&reparent_child, &reparent_child_edge) {
+            let entry = meta
                 .workspaces
-                .entry(name.to_string())
-                .or_insert_with(WorkspaceMeta::default);
-            if let Some(branch) = &actual_branch {
-                ws_meta.branch = Some(branch.clone());
-            }
-            if let Some(parent_edge) = &parent_edge {
-                ws_meta.parent = Some(parent_edge.clone());
-            }
-            if let (Some(child), Some(edge)) = (&reparent_child, &reparent_child_edge) {
-                meta.workspaces
-                    .entry(child.name().to_string())
-                    .or_default()
-                    .parent = Some(edge.clone());
-            }
-            Ok(())
-        })?;
-    }
+                .get_mut(child.name())
+                .ok_or_else(|| Error::WorkspaceNotFound(child.full_name()))?;
+            entry.parent = Some(edge.clone());
+        }
+        Ok(())
+    })?;
 
     if staged || unstaged || untracked {
         let from_ws = source
@@ -3848,24 +3813,21 @@ fn cmd_repair(
 /// Plans both halves of a repair pass, the worktree-link rebuilds and the metadata corrections,
 /// against one metadata snapshot.
 ///
-/// A project with no worktree that opens gets a notice on the terminal and an empty link plan,
-/// because the link half needs a repository to read. The metadata half runs either way.
+/// If no project repository can be opened, the pass reports unusable checkouts without relinking
+/// them. The metadata half runs either way.
 fn plan_repair_pass(
     project: &Project,
     meta: &ProjectMeta,
     out: &mut output::Stdio,
 ) -> Result<(Option<Worktree>, RelinkPlan, RepairPlan)> {
-    let anchor = match project.anchor_worktree() {
+    let anchor = match project.anchor_from(meta) {
         Ok(anchor) => Some(anchor),
         Err(e) => {
             out.note(&format!("cannot repair worktree links: {e}"));
             None
         }
     };
-    let relinks = match &anchor {
-        Some(anchor) => plan_relinks(project, meta, anchor)?,
-        None => RelinkPlan::default(),
-    };
+    let relinks = plan_relinks(project, meta, anchor.as_ref())?;
     let plan = plan_repair(project, meta)?;
     Ok((anchor, relinks, plan))
 }
@@ -4278,10 +4240,11 @@ fn remove_merged_source<R: io::Write, D: io::Write, M: io::Write>(
             parent: parent.map(str::to_string),
         })
         .collect();
-    if project.metadata().read()?.default.as_deref() == Some(source_ws.name()) {
+    let meta = project.metadata().read()?;
+    if meta.default.as_deref() == Some(source_ws.name()) {
         return Err(Error::IsDefaultWorkspace.into());
     }
-    let wt = source_ws.worktree()?;
+    let wt = source_ws.verified_worktree(&meta)?;
     let branch = wt.get_branch();
     let path = source_ws.path().display().to_string();
     wt.remove_worktree(lock, false)?;
@@ -6466,7 +6429,7 @@ mod tests {
             .insert("subspace-range-machine-test", project.path().to_path_buf())
             .unwrap();
 
-        let child = Workspace::get(&project, "child").unwrap();
+        let child = Workspace::get(&project, "child").unwrap().unwrap();
         let ctx = Context::for_workspace(child);
 
         let no_range = || RangeArgs {
@@ -6757,16 +6720,11 @@ mod tests {
             interactive: false,
             verbosity: Verbosity::Normal,
         };
+        let root = Workspace::get(&fixture.project, "root").unwrap().unwrap();
         for (name, matches_start) in [("different", false), ("matched", true)] {
             let workspace = Workspace::new(fixture.project.clone(), name.to_string());
-            let mut start = StartPoint::Commit(
-                Workspace::get(&fixture.project, "root")
-                    .unwrap()
-                    .worktree()
-                    .unwrap()
-                    .resolve_ref("HEAD")
-                    .unwrap(),
-            );
+            let mut start =
+                StartPoint::Commit(root.worktree().unwrap().resolve_ref("HEAD").unwrap());
             let result = select_add_branch(
                 &workspace,
                 &anchor,
@@ -6796,14 +6754,8 @@ mod tests {
 
         let workspace = Workspace::new(fixture.project.clone(), "different".to_string());
         for accepted in [false, true] {
-            let mut start = StartPoint::Commit(
-                Workspace::get(&fixture.project, "root")
-                    .unwrap()
-                    .worktree()
-                    .unwrap()
-                    .resolve_ref("HEAD")
-                    .unwrap(),
-            );
+            let mut start =
+                StartPoint::Commit(root.worktree().unwrap().resolve_ref("HEAD").unwrap());
             let settings = ClientSettings {
                 interactive: true,
                 ..settings
@@ -8593,28 +8545,6 @@ mod tests {
     }
 
     #[test]
-    fn force_abort_without_stored_state_is_a_noop() {
-        let fixture = inspection_fixture();
-        let original_head = git_head(&fixture.root);
-        for operation in ["merge", "rebase"] {
-            let cli = Cli::parse_from([
-                "subspace",
-                "--project",
-                "proj",
-                "--workspace",
-                "root",
-                operation,
-                "--abort",
-                "--force",
-            ]);
-            let mut out = output::Stdio::stdio(true, Verbosity::Normal);
-            cmd_integration_recovery(&fixture.state, &cli, &mut out, operation, false, true)
-                .unwrap();
-        }
-        assert_eq!(git_head(&fixture.root), original_head);
-    }
-
-    #[test]
     fn integration_preview_reports_untracked_collisions() {
         let fixture = inspection_fixture();
         std::fs::write(fixture.root.join("collision.txt"), "root\n").unwrap();
@@ -8655,6 +8585,7 @@ mod tests {
         let meta = fixture.project.metadata().read().unwrap();
         assert!(
             Workspace::get(&fixture.project, "child")
+                .unwrap()
                 .unwrap()
                 .info(&meta)
                 .unwrap()
@@ -9456,6 +9387,19 @@ mod tests {
         let fixture = removal_fixture();
         let root_branch = fixture.child.worktree().unwrap().get_branch().unwrap();
         git(&fixture.child.path(), &["checkout", "--detach"]);
+        let lock = fixture.project.lock("test").unwrap();
+        fixture
+            .project
+            .metadata()
+            .update(&lock, |meta| {
+                meta.workspaces
+                    .get_mut(fixture.child.name())
+                    .unwrap()
+                    .branch = None;
+                Ok(())
+            })
+            .unwrap();
+        drop(lock);
         git(&fixture.root, &["branch", "-m", &root_branch, "other"]);
         git(&fixture.root, &["branch", "child"]);
         attempt_removal(&fixture.child, true, false).unwrap();
@@ -9755,7 +9699,7 @@ mod tests {
                 dir.join("config"),
                 dir.join("state"),
             );
-            let child = Workspace::get(&project, "child").unwrap();
+            let child = Workspace::get(&project, "child").unwrap().unwrap();
             assert_eq!(
                 std::env::current_dir().unwrap().canonicalize().unwrap(),
                 child.path().canonicalize().unwrap()

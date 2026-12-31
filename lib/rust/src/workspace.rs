@@ -11,7 +11,7 @@ use crate::{
     git::GitStatus,
     github::Gh,
     hook::{HookRunner, Kind, Phase, workspace_fields},
-    metadata::{ParentEdge, ProjectMeta, WorkspaceMeta},
+    metadata::{ParentEdge, ProjectMeta},
     name::is_valid_name,
     project::{Project, ProjectLock},
     revision::{Head, Revision, Sha},
@@ -231,10 +231,59 @@ impl Workspace {
         self.project().workspaces_state_path().join(self.name())
     }
 
+    /// Rejects a registered name or a path that is occupied on disk.
+    pub fn require_available(&self, meta: &ProjectMeta) -> Result<()> {
+        if meta.workspaces.contains_key(self.name()) {
+            return Err(Error::WorkspaceExists(self.full_name()));
+        }
+        match self.path().symlink_metadata() {
+            Ok(_) => Err(Error::WorkspaceExists(self.full_name())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     /// Opens the git worktree for this workspace.
     pub fn worktree(&self) -> Result<Worktree> {
         let path = self.path();
-        Worktree::get(&path).ok_or_else(|| Error::NotAWorktree(path.to_string_lossy().into_owned()))
+        self.has_checkout_marker()
+            .then(|| Worktree::get(&path))
+            .flatten()
+            .ok_or_else(|| Error::NotAWorktree(path.to_string_lossy().into_owned()))
+    }
+
+    fn has_checkout_marker(&self) -> bool {
+        self.project()
+            .worktrees_path()
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir())
+            && self.path().symlink_metadata().is_ok_and(|m| m.is_dir())
+            && self
+                .path()
+                .join(".git")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() || m.is_file())
+    }
+
+    /// Verifies a registered checkout's repository and recorded branch before moving or removing it.
+    pub fn verified_worktree(&self, meta: &ProjectMeta) -> Result<Worktree> {
+        let entry = meta
+            .workspaces
+            .get(self.name())
+            .ok_or_else(|| Error::WorkspaceNotFound(self.full_name()))?;
+        let wt = self.worktree()?;
+        if wt.common_dir()? != self.project().anchor_from(meta)?.common_dir()? {
+            return Err(Error::WrongRepository(self.full_name()));
+        }
+        if let Some(branch) = &entry.branch
+            && wt.head_branch_name().as_ref() != Some(branch)
+        {
+            return Err(Error::CheckoutBranchMismatch {
+                workspace: self.full_name(),
+                branch: branch.clone(),
+            });
+        }
+        Ok(wt)
     }
 
     /// Renames this workspace, preserving its branch and moving its metadata and state.
@@ -258,9 +307,11 @@ impl Workspace {
         // Reject an occupied destination before running the pre hook. Check again under the lock
         // because another operation can claim the destination while the hook runs unlocked.
         let ensure_target_free = || -> Result<()> {
-            if workspace.path().exists() {
-                return Err(Error::WorkspaceExists(new_name.to_string()));
+            let meta = project.metadata().read()?;
+            if !meta.workspaces.contains_key(self.name()) {
+                return Err(Error::WorkspaceNotFound(self.full_name()));
             }
+            workspace.require_available(&meta)?;
             if workspace.state_path().exists() {
                 return Err(Error::WorkspaceStateExists(workspace.state_path()));
             }
@@ -276,8 +327,10 @@ impl Workspace {
 
         let lock = project.lock(lock_holder)?;
         ensure_target_free()?;
+        let meta = project.metadata().read()?;
+        let source = self.verified_worktree(&meta)?;
+        let anchor = project.anchor_from(&meta)?;
         std::fs::rename(self.path(), workspace.path())?;
-        workspace.worktree()?.repair(&lock)?;
         project.metadata().update(&lock, |meta| {
             meta.rename_workspace(self.name(), new_name);
             Ok(())
@@ -285,6 +338,11 @@ impl Workspace {
         let old_state = self.state_path();
         if old_state.exists() {
             std::fs::rename(old_state, workspace.state_path())?;
+        }
+        if source.path() == anchor.path() {
+            workspace.worktree()?.repair(&lock)?;
+        } else {
+            anchor.repair_paths(&lock, &[workspace.path()])?;
         }
         drop(lock);
 
@@ -375,10 +433,10 @@ impl Workspace {
         self.parent_edge(meta).map(|parent| parent.name)
     }
 
-    /// The parent workspace, when it exists on disk.
+    /// The parent workspace, when it is registered.
     pub fn parent_workspace(&self, meta: &ProjectMeta) -> Option<Workspace> {
         self.parent_name(meta)
-            .and_then(|name| Workspace::get(self.project(), &name))
+            .and_then(|name| Workspace::registered(self.project(), meta, &name))
     }
 
     /// Classifies whether the stored anchor of this workspace still agrees with the current tip of
@@ -388,7 +446,7 @@ impl Workspace {
             Some(parent) => parent,
             None => return Ok(ParentStatus::Root),
         };
-        let parent_workspace = match Workspace::get(self.project(), &parent.name) {
+        let parent_workspace = match Workspace::registered(self.project(), meta, &parent.name) {
             Some(workspace) => workspace,
             None => {
                 return Err(Error::DanglingParent {
@@ -493,6 +551,12 @@ impl Workspace {
         plan: &RebasePlan,
         io: RebaseIo,
     ) -> Result<RebaseOutcome> {
+        let meta = self.project().metadata().read()?;
+        for workspace in [self, onto_ws] {
+            if !meta.workspaces.contains_key(workspace.name()) {
+                return Err(Error::WorkspaceNotFound(workspace.full_name()));
+            }
+        }
         if let RebasePlan::Replay { branch_point } = plan {
             let worktree = self.worktree()?;
             let onto_sha = onto_head.sha();
@@ -541,8 +605,8 @@ impl Workspace {
         };
         self.project().metadata().update(lock, |m| {
             m.workspaces
-                .entry(self.name().to_string())
-                .or_insert_with(WorkspaceMeta::default)
+                .get_mut(self.name())
+                .ok_or_else(|| Error::WorkspaceNotFound(self.full_name()))?
                 .parent = Some(parent_edge);
             Ok(())
         })?;
@@ -558,7 +622,7 @@ impl Workspace {
     pub fn children(&self, meta: &ProjectMeta) -> Result<Vec<Workspace>> {
         Ok(self
             .project()
-            .workspaces()?
+            .registered_workspaces(meta)?
             .into_iter()
             .filter(|ws| ws.parent_name(meta).as_deref() == Some(self.name()))
             .collect())
@@ -573,7 +637,7 @@ impl Workspace {
         };
         Ok(self
             .project()
-            .workspaces()?
+            .registered_workspaces(meta)?
             .into_iter()
             .filter(|ws| {
                 ws.parent_name(meta).as_deref() == Some(parent.as_str()) && ws.name() != self.name()
@@ -587,11 +651,12 @@ impl Workspace {
         let Some(edge) = self.parent_edge(meta) else {
             return Ok(None);
         };
-        let parent =
-            Workspace::get(self.project(), &edge.name).ok_or_else(|| Error::DanglingParent {
+        let parent = Workspace::registered(self.project(), meta, &edge.name).ok_or_else(|| {
+            Error::DanglingParent {
                 workspace: self.name().to_string(),
                 parent: edge.name.clone(),
-            })?;
+            }
+        })?;
         let worktree = self.worktree()?;
         let head = worktree.head()?;
         let child_has_base = worktree.is_ancestor(&edge.base, &head)?;
@@ -622,12 +687,10 @@ impl Workspace {
 
         let parent = match self.parent_edge(meta) {
             Some(edge) => {
-                let parent_workspace =
-                    Workspace::get(self.project(), &edge.name).ok_or_else(|| {
-                        Error::DanglingParent {
-                            workspace: self.name().to_string(),
-                            parent: edge.name.clone(),
-                        }
+                let parent_workspace = Workspace::registered(self.project(), meta, &edge.name)
+                    .ok_or_else(|| Error::DanglingParent {
+                        workspace: self.name().to_string(),
+                        parent: edge.name.clone(),
                     })?;
                 let parent_worktree = parent_workspace.worktree()?;
                 let parent_head = parent_worktree.head()?;
@@ -761,21 +824,22 @@ impl Workspace {
             .ok_or_else(|| Error::NoRecordedBranch(self.full_name()))
     }
 
-    /// Looks up a workspace by name.
-    /// Returns `None` when the name is invalid or its directory does not exist.
-    pub fn get(project: &Project, name: &str) -> Option<Workspace> {
-        if validate_name(name).is_err() {
-            return None;
-        }
-        let ws = Workspace::new(project.clone(), name.to_string());
-        if ws.path().is_dir() { Some(ws) } else { None }
+    /// Looks up a registered workspace, even if its checkout is missing.
+    pub fn get(project: &Project, name: &str) -> Result<Option<Workspace>> {
+        Ok(Self::registered(project, &project.metadata().read()?, name))
+    }
+
+    /// Looks up a workspace in one metadata snapshot.
+    pub fn registered(project: &Project, meta: &ProjectMeta, name: &str) -> Option<Workspace> {
+        (validate_name(name).is_ok() && meta.workspaces.contains_key(name))
+            .then(|| Workspace::new(project.clone(), name.to_string()))
     }
 }
 
 /// An iterator over the ancestor chain of a workspace, from [`Workspace::ancestors`]. It yields one
 /// parent workspace after another, and stops at the root.
 ///
-/// It yields one [`Error::DanglingParent`] when the metadata names a parent that is not on disk,
+/// It yields one [`Error::DanglingParent`] when the metadata names an unregistered parent,
 /// and one [`Error::CycleDetected`] when the chain goes past a sane depth.
 pub struct Ancestors<'a> {
     current: Option<Workspace>,
@@ -789,7 +853,7 @@ impl Iterator for Ancestors<'_> {
     fn next(&mut self) -> Option<Result<Workspace>> {
         let workspace = self.current.take()?;
         let edge = workspace.parent_edge(self.meta)?;
-        let parent = match Workspace::get(workspace.project(), &edge.name) {
+        let parent = match Workspace::registered(workspace.project(), self.meta, &edge.name) {
             Some(parent) => parent,
             None => {
                 return Some(Err(Error::DanglingParent {
@@ -909,8 +973,19 @@ pub struct Relink {
 /// Why a broken worktree link cannot be rebuilt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unrepairable {
-    /// The directory holds no `.git` file, so it never was a linked worktree.
+    /// The path lacks a valid checkout or a recognizable worktree link.
     NotAWorktree,
+    /// The checkout belongs to a different Git repository.
+    WrongRepository,
+    /// No project repository could be verified.
+    NoRepository,
+    /// The checkout is not on the recorded branch.
+    BranchMismatch {
+        /// The recorded branch.
+        expected: String,
+        /// The checked-out branch, or `None` for detached HEAD.
+        actual: Option<String>,
+    },
     /// The metadata records no branch for the workspace.
     NoBranch,
     /// The branch of the record does not exist in the repository.
@@ -932,6 +1007,7 @@ pub enum Unrepairable {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RelinkPlan {
     relinks: Vec<Relink>,
+    repair_paths: Vec<PathBuf>,
     unrepairable: Vec<(String, Unrepairable)>,
 }
 
@@ -939,6 +1015,11 @@ impl RelinkPlan {
     /// The links that the plan rebuilds, in workspace order.
     pub fn relinks(&self) -> &[Relink] {
         &self.relinks
+    }
+
+    /// The registered checkout paths to pass to `git worktree repair`.
+    pub fn repair_paths(&self) -> &[PathBuf] {
+        &self.repair_paths
     }
 
     /// The broken links that the plan cannot rebuild, each with its reason, in workspace order.
@@ -950,14 +1031,6 @@ impl RelinkPlan {
     pub fn is_empty(&self) -> bool {
         self.relinks.is_empty() && self.unrepairable.is_empty()
     }
-}
-
-/// The name of the administrative entry of a workspace. It comes from the `.git` file of the
-/// workspace, with the workspace name as the fallback when nothing can read that file. The two
-/// names differ after a rename of the workspace, which moves the directory and leaves the entry
-/// under its first name.
-fn entry_name(ws: &Workspace) -> String {
-    crate::worktree::linked_entry_name(&ws.path()).unwrap_or_else(|| ws.name().to_string())
 }
 
 /// Plans the worktree-link rebuilds for `project` against `meta`, and reads the repository through
@@ -974,28 +1047,62 @@ fn entry_name(ws: &Workspace) -> String {
 pub fn plan_relinks(
     project: &Project,
     meta: &ProjectMeta,
-    anchor: &Worktree,
+    anchor: Option<&Worktree>,
 ) -> Result<RelinkPlan> {
     let mut plan = RelinkPlan::default();
+    let common_dir = anchor.map(Worktree::common_dir).transpose()?;
     let mut claimed: HashMap<String, String> = HashMap::new();
-    for ws in project.workspaces()? {
-        let dot_git = ws.path().join(".git");
-        if ws.worktree().is_ok() || dot_git.is_dir() {
+    for ws in project.registered_workspaces(meta)? {
+        let path = ws.path();
+        if checkout_missing(&ws)? {
             continue;
         }
-        if !dot_git.is_file() {
-            plan.unrepairable
-                .push((ws.name().to_string(), Unrepairable::NotAWorktree));
+        let recorded = &meta.workspaces[ws.name()].branch;
+        let name = ws.name().to_string();
+        if let Ok(worktree) = ws.worktree() {
+            let reason = match &common_dir {
+                None => Some(Unrepairable::NoRepository),
+                Some(common) if worktree.common_dir()? != *common => {
+                    Some(Unrepairable::WrongRepository)
+                }
+                Some(_) => branch_mismatch(recorded.as_ref(), worktree.head_branch_name()),
+            };
+            if let Some(reason) = reason {
+                plan.unrepairable.push((name, reason));
+            } else if path.join(".git").is_file() {
+                plan.repair_paths.push(path);
+            }
             continue;
         }
-        if anchor.has_worktree_link(&entry_name(&ws)) {
+        if !ws.has_checkout_marker() || !path.join(".git").is_file() {
+            plan.unrepairable.push((name, Unrepairable::NotAWorktree));
             continue;
         }
-        match meta
-            .workspaces
-            .get(ws.name())
-            .and_then(|m| m.branch.clone())
-        {
+        let Some(anchor) = anchor else {
+            plan.unrepairable.push((name, Unrepairable::NoRepository));
+            continue;
+        };
+        let Some((entry, exists)) = anchor.broken_link_entry(&path) else {
+            plan.unrepairable.push((name, Unrepairable::NotAWorktree));
+            continue;
+        };
+        if exists {
+            let Ok(head) = std::fs::read_to_string(entry.join("HEAD")) else {
+                plan.unrepairable.push((name, Unrepairable::NotAWorktree));
+                continue;
+            };
+            let branch = head
+                .trim()
+                .strip_prefix("ref: refs/heads/")
+                .map(str::to_string);
+            if let Some(reason) = branch_mismatch(recorded.as_ref(), branch) {
+                plan.unrepairable.push((name, reason));
+            } else {
+                plan.repair_paths.push(path);
+            }
+            continue;
+        }
+        match recorded.clone() {
             None => plan
                 .unrepairable
                 .push((ws.name().to_string(), Unrepairable::NoBranch)),
@@ -1023,6 +1130,15 @@ pub fn plan_relinks(
     Ok(plan)
 }
 
+fn branch_mismatch(expected: Option<&String>, actual: Option<String>) -> Option<Unrepairable> {
+    expected
+        .filter(|expected| actual.as_ref() != Some(*expected))
+        .map(|expected| Unrepairable::BranchMismatch {
+            expected: expected.clone(),
+            actual,
+        })
+}
+
 /// Applies `plan` and repairs the worktree links of the project, in the order that the operations
 /// need: it rebuilds the deleted entries, it rewrites the stale links with `git worktree repair`,
 /// and it prunes the dead entries last. An earlier prune collects the stale entries that the
@@ -1038,6 +1154,7 @@ pub fn apply_relinks(
 ) -> Result<RelinkPlan> {
     let mut applied = RelinkPlan {
         relinks: Vec::new(),
+        repair_paths: Vec::new(),
         unrepairable: plan.unrepairable,
     };
     for relink in plan.relinks {
@@ -1049,19 +1166,18 @@ pub fn apply_relinks(
                 .push((relink.workspace, Unrepairable::RebuildFailed(e.to_string()))),
         }
     }
-    let paths: Vec<PathBuf> = project
-        .workspaces()?
-        .iter()
-        .filter(|ws| {
-            ws.worktree().is_ok()
-                || (ws.path().join(".git").exists() && anchor.has_worktree_link(&entry_name(ws)))
-        })
-        .map(|ws| ws.path())
-        .collect();
-    anchor.repair_paths(lock, &paths)?;
+    anchor.repair_paths(lock, &plan.repair_paths)?;
     anchor.prune_worktrees(lock)?;
     applied.unrepairable.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(applied)
+}
+
+fn checkout_missing(workspace: &Workspace) -> Result<bool> {
+    match workspace.path().symlink_metadata() {
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Plans the repairs to the workspace metadata of `project` against the worktrees on disk. It drops
@@ -1072,11 +1188,12 @@ pub fn apply_relinks(
 /// A parent reference that names no live workspace counts as dead too, so the children of that
 /// parent become roots.
 pub fn plan_repair(project: &Project, meta: &ProjectMeta) -> Result<RepairPlan> {
-    let live: HashSet<String> = project
-        .workspaces()?
-        .into_iter()
-        .map(|ws| ws.name().to_string())
-        .collect();
+    let mut live = HashSet::new();
+    for ws in project.registered_workspaces(meta)? {
+        if !checkout_missing(&ws)? {
+            live.insert(ws.name().to_string());
+        }
+    }
 
     let mut dead: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -1163,12 +1280,16 @@ fn reparent_edge(
     target_names: &HashSet<&str>,
     meta: &ProjectMeta,
 ) -> Result<Option<ParentEdge>> {
-    let worktree = child.worktree()?;
+    let mut worktree = None;
     let mut base = child_edge_base;
     let mut node = removed_parent.clone();
     loop {
         let Some(edge) = node.parent_edge(meta) else {
             return Ok(None);
+        };
+        let worktree = match &worktree {
+            Some(wt) => wt,
+            None => worktree.insert(child.project().anchor_from(meta)?),
         };
         base = if worktree.is_ancestor(&edge.base, &base)? {
             edge.base
@@ -1181,39 +1302,30 @@ fn reparent_edge(
                 base,
             }));
         }
-        match Workspace::get(child.project(), &edge.name) {
+        match Workspace::registered(child.project(), meta, &edge.name) {
             Some(next) => node = next,
             None => return Ok(None),
         }
     }
 }
 
-/// Plans the parent edges that come from an insert of `new_ws` between `child` and its former
-/// parent.
-///
-/// `new_ws` takes the former parent, when there is one, through a new [`Workspace::branch_base`]
-/// anchor off the tip of `new_ws`. `child` anchors onto `new_ws` the same way, off the current tip
-/// of `child`.
-///
-/// `former_parent_edge` is the edge of `child` into its former parent, as it was before the insert.
-/// It is `None` for an insert above a root, and then `new_ws` becomes a root too. Returns the edge
-/// of `new_ws` and the new edge of `child`.
+/// Plans the edges for inserting `new_ws` at `start` between `child` and its former parent.
+/// The new workspace does not need to exist yet.
 pub fn plan_insert_parent(
     child: &Workspace,
-    former_parent_edge: Option<&ParentEdge>,
+    former_parent: Option<&Workspace>,
     new_ws: &Workspace,
+    start: &impl Revision,
 ) -> Result<(Option<ParentEdge>, ParentEdge)> {
-    let former_parent =
-        former_parent_edge.and_then(|edge| Workspace::get(child.project(), &edge.name));
-    let new_ws_edge = match former_parent {
-        Some(former_parent) => {
-            let new_ws_tip = new_ws.worktree()?.head()?;
-            Some(former_parent.edge_for_child(&new_ws_tip)?)
-        }
-        None => None,
+    let new_ws_edge = former_parent
+        .map(|parent| parent.edge_for_child(start))
+        .transpose()?;
+    let child_wt = child.worktree()?;
+    let child_head = child_wt.head()?;
+    let child_edge = ParentEdge {
+        name: new_ws.name().to_string(),
+        base: child_wt.merge_base(start, &child_head)?,
     };
-    let child_head = child.worktree()?.head()?;
-    let child_edge = new_ws.edge_for_child(&child_head)?;
     Ok((new_ws_edge, child_edge))
 }
 
@@ -1263,9 +1375,10 @@ impl WorkspaceTree {
     /// under its root ancestor. It reads the worktrees and the metadata from disk.
     pub fn from_workspace(workspace: &Workspace) -> Result<WorkspaceTree> {
         let project = workspace.project();
-        let all_workspaces = project.workspaces()?;
+        let meta = project.metadata().read()?;
+        let all_workspaces = project.registered_workspaces(&meta)?;
         let names: HashSet<&str> = all_workspaces.iter().map(|ws| ws.name()).collect();
-        let edges = project.metadata().read()?.edges(&names);
+        let edges = meta.edges(&names);
         let root_name = tree::find_root(workspace.name().to_string(), |name| {
             edges.get(name.as_str()).cloned()
         })?;
@@ -1274,9 +1387,10 @@ impl WorkspaceTree {
 
     /// Every workspace tree of the project.
     pub fn roots(project: &Project) -> Result<Vec<WorkspaceTree>> {
-        let workspaces = project.workspaces()?;
+        let meta = project.metadata().read()?;
+        let workspaces = project.registered_workspaces(&meta)?;
         let names: HashSet<&str> = workspaces.iter().map(|ws| ws.name()).collect();
-        let edges = project.metadata().read()?.edges(&names);
+        let edges = meta.edges(&names);
 
         let mut assigned: HashSet<String> = HashSet::new();
         let mut trees = Vec::new();
@@ -1455,6 +1569,14 @@ mod tests {
         commit(&child_path, "a\nb\nchild\n", "child work");
 
         let parent_ws = Workspace::new(project.clone(), "parent".to_string());
+        let lock = project.lock("test").unwrap();
+        project
+            .metadata()
+            .update(&lock, |meta| {
+                *meta = meta_with_edge(fork);
+                Ok(())
+            })
+            .unwrap();
         let child_ws = Workspace::new(project, "child".to_string());
         (dir, parent_ws, child_ws, fork)
     }
@@ -1476,12 +1598,29 @@ mod tests {
             dir.path().join("alpha/config"),
             dir.path().join("state"),
         );
-        for name in ["main", "my-workspace_2"] {
-            std::fs::create_dir_all(project.worktrees_path().join(name)).unwrap();
-            assert_eq!(Workspace::get(&project, name).unwrap().name(), name);
-        }
-        for name in [".", "..", "main/..", "../../alpha/worktrees/main"] {
-            assert!(Workspace::get(&project, name).is_none());
+        let lock = project.lock("test").unwrap();
+        project
+            .metadata()
+            .update(&lock, |meta| {
+                meta.workspaces
+                    .insert("main".to_string(), WorkspaceMeta::default());
+                Ok(())
+            })
+            .unwrap();
+        std::fs::create_dir_all(project.worktrees_path().join("unregistered")).unwrap();
+
+        assert_eq!(
+            Workspace::get(&project, "main").unwrap().unwrap().name(),
+            "main"
+        );
+        for name in [
+            "unregistered",
+            ".",
+            "..",
+            "main/..",
+            "../../alpha/worktrees/main",
+        ] {
+            assert!(Workspace::get(&project, name).unwrap().is_none());
         }
     }
 
@@ -2349,6 +2488,7 @@ mod tests {
         let project = parent_ws.project().clone();
         let mut meta = meta_with_edge(fork);
         meta.default = Some("vanished".to_string());
+        std::fs::create_dir(project.worktrees_path().join("vanished")).unwrap();
 
         let plan = plan_repair(&project, &meta).unwrap();
         assert_eq!(plan.stale_default(), Some("vanished"));
@@ -2383,7 +2523,11 @@ mod tests {
         let project = parent_ws.project().clone();
         let meta = meta_with_edge(fork);
         let anchor = parent_ws.worktree().unwrap();
-        assert!(plan_relinks(&project, &meta, &anchor).unwrap().is_empty());
+        assert!(
+            plan_relinks(&project, &meta, Some(&anchor))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2395,7 +2539,7 @@ mod tests {
         delete_child_link(&parent_ws);
         let anchor = parent_ws.worktree().unwrap();
 
-        let plan = plan_relinks(&project, &meta, &anchor).unwrap();
+        let plan = plan_relinks(&project, &meta, Some(&anchor)).unwrap();
         assert_eq!(
             plan.relinks(),
             [Relink {
@@ -2423,18 +2567,24 @@ mod tests {
         assert!(child_ws.worktree().is_err());
         let anchor = parent_ws.worktree().unwrap();
 
-        assert!(plan_relinks(&project, &meta, &anchor).unwrap().is_empty());
+        assert!(
+            plan_relinks(&project, &meta, Some(&anchor))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
     fn plan_relinks_reports_a_directory_that_never_was_a_worktree() {
         let (_dir, parent_ws, _child_ws, fork) = parent_child();
         let project = parent_ws.project().clone();
-        let meta = meta_with_edge(fork);
+        let mut meta = meta_with_edge(fork);
+        meta.workspaces
+            .insert("ghost".to_string(), WorkspaceMeta::default());
         std::fs::create_dir(project.worktrees_path().join("ghost")).unwrap();
         let anchor = parent_ws.worktree().unwrap();
 
-        let plan = plan_relinks(&project, &meta, &anchor).unwrap();
+        let plan = plan_relinks(&project, &meta, Some(&anchor)).unwrap();
         assert!(plan.relinks().is_empty());
         assert_eq!(
             plan.unrepairable(),
@@ -2450,7 +2600,7 @@ mod tests {
         delete_child_link(&parent_ws);
         let anchor = parent_ws.worktree().unwrap();
 
-        let plan = plan_relinks(&project, &meta, &anchor).unwrap();
+        let plan = plan_relinks(&project, &meta, Some(&anchor)).unwrap();
         assert!(plan.relinks().is_empty());
         assert_eq!(
             plan.unrepairable(),
@@ -2467,7 +2617,7 @@ mod tests {
         delete_child_link(&parent_ws);
         let anchor = parent_ws.worktree().unwrap();
 
-        let plan = plan_relinks(&project, &meta, &anchor).unwrap();
+        let plan = plan_relinks(&project, &meta, Some(&anchor)).unwrap();
         assert!(plan.relinks().is_empty());
         assert_eq!(
             plan.unrepairable(),
@@ -2488,7 +2638,7 @@ mod tests {
         delete_child_link(&parent_ws);
         let anchor = parent_ws.worktree().unwrap();
 
-        let plan = plan_relinks(&project, &meta, &anchor).unwrap();
+        let plan = plan_relinks(&project, &meta, Some(&anchor)).unwrap();
         assert!(plan.relinks().is_empty());
         assert_eq!(
             plan.unrepairable(),
@@ -2529,7 +2679,7 @@ mod tests {
         std::fs::remove_dir_all(twin_admin).unwrap();
         let anchor = parent_ws.worktree().unwrap();
 
-        let plan = plan_relinks(&project, &meta, &anchor).unwrap();
+        let plan = plan_relinks(&project, &meta, Some(&anchor)).unwrap();
         assert_eq!(
             plan.relinks(),
             [Relink {
@@ -2611,12 +2761,12 @@ mod tests {
         let anchor = parent_ws.worktree().unwrap();
         let lock = project.lock("test").unwrap();
 
-        let plan = plan_relinks(&project, &meta, &anchor).unwrap();
+        let plan = plan_relinks(&project, &meta, Some(&anchor)).unwrap();
         let applied = apply_relinks(&project, plan, &anchor, &lock).unwrap();
 
         assert_eq!(applied.relinks().len(), 1);
         assert!(applied.unrepairable().is_empty());
-        for ws in project.workspaces().unwrap() {
+        for ws in project.registered_workspaces(&meta).unwrap() {
             assert!(ws.worktree().is_ok());
         }
         let status = child_ws.worktree().unwrap().status().unwrap();
@@ -2646,7 +2796,7 @@ mod tests {
         let anchor = parent_ws.worktree().unwrap();
         let lock = project.lock("test").unwrap();
 
-        let plan = plan_relinks(&project, &meta, &anchor).unwrap();
+        let plan = plan_relinks(&project, &meta, Some(&anchor)).unwrap();
         let applied = apply_relinks(&project, plan, &anchor, &lock).unwrap();
 
         assert!(applied.is_empty());
@@ -3630,21 +3780,9 @@ mod tests {
     #[test]
     fn plan_insert_parent_mid_chain() {
         let (_dir, parent_ws, child_ws, fork) = parent_child();
-        // The new workspace forks at the tip of the former parent, which is the start point that
-        // `--parent-of` of `cmd_add` uses.
-        add_worktree(
-            &parent_ws.path(),
-            &parent_ws.project().worktrees_path(),
-            "new",
-        );
         let new_ws = Workspace::new(parent_ws.project().clone(), "new".to_string());
-        let former_parent_edge = ParentEdge {
-            name: "parent".to_string(),
-            base: fork,
-        };
-
         let (new_ws_edge, child_edge) =
-            plan_insert_parent(&child_ws, Some(&former_parent_edge), &new_ws).unwrap();
+            plan_insert_parent(&child_ws, Some(&parent_ws), &new_ws, &fork).unwrap();
 
         assert_eq!(
             new_ws_edge,
@@ -3665,17 +3803,11 @@ mod tests {
     #[test]
     fn plan_insert_parent_above_a_root() {
         let (_dir, parent_ws, _child_ws, _fork) = parent_child();
-        // Insert "new" above `parent_ws`, which is a root and has no former parent. This is what
-        // `--parent-of` of `cmd_add` does on a root workspace.
-        add_worktree(
-            &parent_ws.path(),
-            &parent_ws.project().worktrees_path(),
-            "new",
-        );
         let new_ws = Workspace::new(parent_ws.project().clone(), "new".to_string());
         let parent_tip = rev(&parent_ws.path(), "HEAD");
 
-        let (new_ws_edge, child_edge) = plan_insert_parent(&parent_ws, None, &new_ws).unwrap();
+        let (new_ws_edge, child_edge) =
+            plan_insert_parent(&parent_ws, None, &new_ws, &parent_tip).unwrap();
 
         assert_eq!(new_ws_edge, None);
         assert_eq!(
