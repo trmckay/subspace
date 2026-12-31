@@ -297,6 +297,30 @@ pub fn unrepairable_json<'a>(name: &'a str, why: &'a Unrepairable) -> Unrepairab
             branch: None,
             holder: None,
         },
+        Unrepairable::WrongRepository => UnrepairableJson {
+            workspace: name,
+            reason: "wrong_repository",
+            message: "checkout belongs to a different Git repository".to_string(),
+            branch: None,
+            holder: None,
+        },
+        Unrepairable::NoRepository => UnrepairableJson {
+            workspace: name,
+            reason: "no_repository",
+            message: "could not verify the project's Git repository".to_string(),
+            branch: None,
+            holder: None,
+        },
+        Unrepairable::BranchMismatch { expected, actual } => UnrepairableJson {
+            workspace: name,
+            reason: "branch_mismatch",
+            message: match actual {
+                Some(actual) => format!("found branch {actual}, expected {expected}"),
+                None => format!("found a detached HEAD, expected branch {expected}"),
+            },
+            branch: Some(expected),
+            holder: None,
+        },
         Unrepairable::NoBranch => UnrepairableJson {
             workspace: name,
             reason: "no_branch",

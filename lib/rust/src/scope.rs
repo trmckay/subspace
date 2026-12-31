@@ -132,11 +132,11 @@ impl Context {
                 TargetScope::Any => {
                     let project = Project::get(registry, project_name)?
                         .ok_or_else(|| Error::ProjectNotFound(project_name.to_string()))?;
-                    Workspace::get(&project, ws_name)
+                    Workspace::get(&project, ws_name)?
                         .ok_or_else(|| Error::WorkspaceNotFound(target.to_string()))
                 }
                 TargetScope::SameProject if project_name == self.scope.project().name() => {
-                    Workspace::get(self.scope.project(), ws_name)
+                    Workspace::get(self.scope.project(), ws_name)?
                         .ok_or_else(|| Error::WorkspaceNotFound(ws_name.to_string()))
                 }
                 TargetScope::SameProject => Err(Error::CrossProjectTarget {
@@ -145,7 +145,7 @@ impl Context {
                 }),
             }
         } else {
-            Workspace::get(self.scope.project(), target)
+            Workspace::get(self.scope.project(), target)?
                 .ok_or_else(|| Error::WorkspaceNotFound(target.to_string()))
         }
     }
@@ -203,17 +203,15 @@ impl Scope {
         let Some((name, project_path)) = best else {
             return Ok(None);
         };
-        let project = match Project::open(name, project_path.clone())? {
-            Some(p) => p,
-            None => return Ok(None),
-        };
+        let project = Project::new(name, project_path.clone())?;
 
         let rel = path.strip_prefix(&project_path).unwrap();
-        let mut components = rel.components().filter_map(|c| c.as_os_str().to_str());
-        if let (Some(worktrees), Some(ws_name)) = (components.next(), components.next())
-            && worktrees == WORKTREES_DIR
+        let mut components = rel.components();
+        if let (Some(worktrees), Some(workspace)) = (components.next(), components.next())
+            && worktrees.as_os_str() == WORKTREES_DIR
+            && let Some(ws_name) = workspace.as_os_str().to_str()
         {
-            return Ok(Some(match Workspace::get(&project, ws_name) {
+            return Ok(Some(match Workspace::get(&project, ws_name)? {
                 Some(ws) => Scope::Workspace(ws),
                 None => Scope::Project(project),
             }));
@@ -265,7 +263,7 @@ impl Scope {
                     Some(_) => return Ok(None),
                     None => name,
                 };
-                match Workspace::get(&project, bare) {
+                match Workspace::get(&project, bare)? {
                     Some(ws) => Scope::Workspace(ws),
                     None => return Ok(None),
                 }
@@ -279,24 +277,34 @@ impl Scope {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{commit, git};
+    use crate::metadata::WorkspaceMeta;
     use std::path::PathBuf;
 
-    /// Builds two sibling projects, `alpha` and `beta`, each with a single `main` workspace and one
-    /// commit, and registers both. Returns the canonicalized parent directory and the registry,
+    fn register_main(registry: &mut GlobalState, name: &str, path: PathBuf) {
+        let project = Project::new(name.to_string(), path.clone()).unwrap();
+        let lock = project.lock("test").unwrap();
+        project
+            .metadata()
+            .update(&lock, |meta| {
+                meta.workspaces
+                    .insert("main".to_string(), WorkspaceMeta::default());
+                Ok(())
+            })
+            .unwrap();
+        registry.insert(name, path).unwrap();
+    }
+
+    /// Builds and registers two sibling projects, `alpha` and `beta`, each with a `main` workspace.
+    /// Returns the canonicalized parent directory and the registry,
     /// beside the tempdir that keeps them alive.
     fn two_projects() -> (tempfile::TempDir, PathBuf, GlobalState) {
         let dir = tempfile::tempdir().unwrap();
+        crate::paths::set_test_home(dir.path());
         let mut registry = GlobalState::default();
-        for project in ["alpha", "beta"] {
-            let ws = dir.path().join(project).join(WORKTREES_DIR).join("main");
-            std::fs::create_dir_all(&ws).unwrap();
-            git(&ws, &["init", "-q"]);
-            commit(&ws, "x\n", "initial");
-        }
         let pdir = dir.path().canonicalize().unwrap();
         for project in ["alpha", "beta"] {
-            registry.insert(project, pdir.join(project)).unwrap();
+            std::fs::create_dir_all(workspace_path(&pdir, project)).unwrap();
+            register_main(&mut registry, project, pdir.join(project));
         }
         (dir, pdir, registry)
     }
@@ -307,34 +315,17 @@ mod tests {
 
     /// Builds a project `outer` at the tempdir root, and a second project `inner` registered at a
     /// path nested inside `outer`'s `main` workspace (`outer/worktrees/main/inner`). Both hold a
-    /// single `main` workspace with one commit. Returns the canonicalized tempdir and the registry,
+    /// single `main` workspace. Returns the canonicalized tempdir and the registry,
     /// beside the tempdir that keeps them alive.
     fn nested_projects() -> (tempfile::TempDir, PathBuf, GlobalState) {
         let dir = tempfile::tempdir().unwrap();
+        crate::paths::set_test_home(dir.path());
         let mut registry = GlobalState::default();
-
-        let outer_ws = dir.path().join("outer").join(WORKTREES_DIR).join("main");
-        std::fs::create_dir_all(&outer_ws).unwrap();
-        git(&outer_ws, &["init", "-q"]);
-        commit(&outer_ws, "x\n", "initial");
-
-        let inner_dir = outer_ws.join("inner");
-        let inner_ws = inner_dir.join(WORKTREES_DIR).join("main");
-        std::fs::create_dir_all(&inner_ws).unwrap();
-        git(&inner_ws, &["init", "-q"]);
-        commit(&inner_ws, "x\n", "initial");
-
         let root = dir.path().canonicalize().unwrap();
-        registry.insert("outer", root.join("outer")).unwrap();
-        registry
-            .insert(
-                "inner",
-                root.join("outer")
-                    .join(WORKTREES_DIR)
-                    .join("main")
-                    .join("inner"),
-            )
-            .unwrap();
+        let inner = workspace_path(&root, "outer").join("inner");
+        std::fs::create_dir_all(inner.join(WORKTREES_DIR).join("main")).unwrap();
+        register_main(&mut registry, "outer", root.join("outer"));
+        register_main(&mut registry, "inner", inner);
 
         (dir, root, registry)
     }

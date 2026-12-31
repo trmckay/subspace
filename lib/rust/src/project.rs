@@ -11,7 +11,7 @@ use std::{
 use crate::{
     error::{Error, Result},
     fs::try_flock_exclusive,
-    metadata::Metadata,
+    metadata::{Metadata, ProjectMeta, WorkspaceMeta},
     name::is_valid_name,
     paths,
     registry::GlobalState,
@@ -53,19 +53,6 @@ pub fn validate_project_name(name: &str) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-/// Reports whether `path` is a project root: a directory whose `worktrees/` subdirectory holds at
-/// least one valid git worktree. The content is the marker, so a project root carries nothing that
-/// exists only to be found.
-pub fn is_project_root(path: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(path.join(WORKTREES_DIR)) else {
-        return false;
-    };
-    entries
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-        .any(|e| Worktree::get(&e.path()).is_some())
 }
 
 /// Returns the directory a rename to `new_name` moves `project` into: a sibling of its current
@@ -225,70 +212,66 @@ impl Project {
         Ok(self.metadata().read()?.branch_prefix)
     }
 
-    /// Lists all workspaces in this project, sorted by name.
+    /// Lists registered workspaces, including missing checkouts, sorted by name.
     pub fn workspaces(&self) -> Result<Vec<Workspace>> {
-        let ws_dir = self.worktrees_path();
-        if !ws_dir.is_dir() {
-            return Ok(Vec::new());
-        }
-        let mut entries = Vec::new();
-        for entry in std::fs::read_dir(&ws_dir)?.filter_map(|entry| entry.ok()) {
-            if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') {
-                continue;
-            }
-            validate_name(&name)?;
-            entries.push(name);
-        }
-        entries.sort();
-        Ok(entries
-            .into_iter()
-            .map(|name| Workspace::new(self.clone(), name))
-            .collect())
+        self.registered_workspaces(&self.metadata().read()?)
     }
 
-    /// Returns any valid worktree within this project, for project-level git commands that need a
-    /// cwd (for example `git branch -D`, `git worktree add`).
-    ///
-    /// Iterates workspaces in sorted order and returns the first that opens as a git worktree.
-    pub fn anchor_worktree(&self) -> Result<Worktree> {
-        self.workspaces()?
+    /// Lists workspaces from one metadata snapshot, sorted by name.
+    pub fn registered_workspaces(&self, meta: &ProjectMeta) -> Result<Vec<Workspace>> {
+        let mut names: Vec<_> = meta.workspaces.keys().collect();
+        names.sort();
+        names
             .into_iter()
-            .find_map(|ws| ws.worktree().ok())
-            .ok_or_else(|| Error::NoWorktree(self.name().to_string()))
+            .map(|name| {
+                validate_name(name)?;
+                Ok(Workspace::new(self.clone(), name.clone()))
+            })
+            .collect()
+    }
+
+    /// Opens the project's main Git worktree for project-level commands.
+    pub fn anchor_worktree(&self) -> Result<Worktree> {
+        self.anchor_from(&self.metadata().read()?)
+    }
+
+    /// Finds the main Git worktree among registered paths in one metadata snapshot.
+    pub fn anchor_from(&self, meta: &ProjectMeta) -> Result<Worktree> {
+        let mut anchor = None;
+        for ws in self.registered_workspaces(meta)? {
+            let git_dir = ws.path().join(".git");
+            if !git_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let Ok(worktree) = ws.worktree() else {
+                continue;
+            };
+            if worktree.common_dir()? != git_dir.canonicalize()? {
+                continue;
+            }
+            if anchor.is_some() {
+                return Err(Error::ConflictingWorktrees(self.name().to_string()));
+            }
+            anchor = Some(worktree);
+        }
+        anchor.ok_or_else(|| Error::NoWorktree(self.name().to_string()))
     }
 
     /// Returns the project's default workspace, if configured.
     pub fn default_workspace(&self) -> Result<Option<Workspace>> {
         let meta = self.metadata().read()?;
-        match meta.default.as_deref() {
-            Some(name) => Ok(Workspace::get(self, name)),
-            None => Ok(None),
-        }
+        Ok(meta
+            .default
+            .as_deref()
+            .and_then(|name| Workspace::registered(self, &meta, name)))
     }
 
-    /// Opens the project at an explicit `path`. Returns `None` when the directory has no worktrees.
-    /// Unlike [`Project::get`], this does not read the registry: it is for callers that already
-    /// hold the project path.
-    pub fn open(name: String, path: PathBuf) -> Result<Option<Project>> {
-        let project = Project::new(name, path)?;
-        if is_project_root(project.path()) {
-            Ok(Some(project))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Looks up a registered project by name. Returns `None` when it is not in the registry or has
-    /// no worktrees.
+    /// Looks up a registered project by name, even if its checkouts are unavailable.
     pub fn get(registry: &GlobalState, name: &str) -> Result<Option<Project>> {
-        match registry.get(name) {
-            Some(path) => Project::open(name.to_string(), path.to_path_buf()),
-            None => Ok(None),
-        }
+        registry
+            .get(name)
+            .map(|path| Project::new(name.to_string(), path.to_path_buf()))
+            .transpose()
     }
 
     /// Deletes a local branch only when Git finds it fully merged.
@@ -357,15 +340,12 @@ impl Project {
         ]
     }
 
-    /// Returns all registered projects that have worktrees, sorted by name.
+    /// Returns all registered projects, sorted by name.
     pub fn all(registry: &GlobalState) -> Result<Vec<Project>> {
-        let mut projects = Vec::new();
-        for (name, path) in registry.all() {
-            if let Some(p) = Project::open(name.to_string(), path.to_path_buf())? {
-                projects.push(p);
-            }
-        }
-        Ok(projects)
+        registry
+            .all()
+            .map(|(name, path)| Project::new(name.to_string(), path.to_path_buf()))
+            .collect()
     }
 }
 
@@ -431,17 +411,28 @@ pub fn create_project(
         }
     };
 
-    if let Err(e) = project.metadata().update(&lock, |meta| {
-        meta.default = Some(root.clone());
-        Ok(())
-    }) {
+    let workspace = Workspace::new(project.clone(), root);
+    if let Err(e) = (|| {
+        validate_name(workspace.name())?;
+        let branch = workspace.worktree()?.head_branch_name();
+        project.metadata().update(&lock, |meta| {
+            meta.default = Some(workspace.name().to_string());
+            meta.workspaces.insert(
+                workspace.name().to_string(),
+                WorkspaceMeta {
+                    branch,
+                    ..WorkspaceMeta::default()
+                },
+            );
+            Ok(())
+        })
+    })() {
         drop(lock);
         let _ = std::fs::remove_dir_all(project.path());
         let _ = std::fs::remove_dir_all(&state);
         return Err(e);
     }
 
-    let workspace = Workspace::new(project.clone(), root);
     Ok((project, lock, workspace))
 }
 
@@ -554,7 +545,8 @@ mod tests {
         std::fs::write(config.join("marker"), "keep").unwrap();
 
         assert!(
-            create_project("demo".to_string(), &path, "init", |_, _| {
+            create_project("demo".to_string(), &path, "init", |worktrees, _| {
+                Worktree::init_empty(&worktrees.join("main"))?;
                 Ok("main".to_string())
             })
             .is_err()
@@ -646,14 +638,21 @@ mod tests {
     }
 
     #[test]
-    fn workspaces_lists_valid_directory_names_in_order() {
+    fn workspaces_lists_registered_names_in_order_even_when_a_checkout_is_missing() {
         let dir = tempfile::tempdir().unwrap();
         let project = temp_project(&dir);
-        for name in ["z-last", "main", "_private"] {
-            std::fs::create_dir_all(project.worktrees_path().join(name)).unwrap();
-        }
-        std::fs::create_dir(project.worktrees_path().join(".hidden invalid")).unwrap();
-        std::fs::write(project.worktrees_path().join("not-a-directory"), "").unwrap();
+        std::fs::create_dir_all(project.worktrees_path().join("unregistered checkout")).unwrap();
+        let lock = project.lock("test").unwrap();
+        project
+            .metadata()
+            .update(&lock, |meta| {
+                for name in ["z-last", "main", "_private"] {
+                    meta.workspaces
+                        .insert(name.to_string(), WorkspaceMeta::default());
+                }
+                Ok(())
+            })
+            .unwrap();
 
         let names: Vec<_> = project
             .workspaces()
@@ -666,12 +665,19 @@ mod tests {
     }
 
     #[test]
-    fn workspaces_reject_invalid_legacy_names() {
+    fn workspaces_reject_invalid_registered_names() {
         for name in ["-leading", "two words", "caf\u{e9}", "owner\\name"] {
             let dir = tempfile::tempdir().unwrap();
             let project = temp_project(&dir);
-            std::fs::create_dir_all(project.worktrees_path().join("main")).unwrap();
-            std::fs::create_dir(project.worktrees_path().join(name)).unwrap();
+            let lock = project.lock("test").unwrap();
+            project
+                .metadata()
+                .update(&lock, |meta| {
+                    meta.workspaces
+                        .insert(name.to_string(), WorkspaceMeta::default());
+                    Ok(())
+                })
+                .unwrap();
 
             assert!(matches!(project.workspaces(), Err(Error::InvalidName(_))));
         }

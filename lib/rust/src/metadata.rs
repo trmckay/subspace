@@ -31,7 +31,7 @@ pub struct ProjectMeta {
     pub default: Option<String>,
     /// Prefix prepended to auto-derived branch names (`<prefix>/<name>`).
     pub branch_prefix: Option<String>,
-    /// Per-workspace metadata keyed by workspace name.
+    /// Registered workspaces and their metadata, keyed by workspace name.
     pub workspaces: HashMap<String, WorkspaceMeta>,
 }
 
@@ -57,9 +57,8 @@ struct ProjectConfig {
     branch_prefix: Option<String>,
 }
 
-/// The half of a project's metadata subspace derives and maintains, persisted to `workspaces.json`
-/// in the state directory. It carries the schema version, so it is the document a stale build is
-/// caught on.
+/// Workspace membership and metadata, persisted to `workspaces.json` in the state directory.
+/// This document also carries the schema version.
 #[derive(Debug, Deserialize, Serialize)]
 struct ProjectState {
     #[serde(default)]

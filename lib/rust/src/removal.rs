@@ -105,6 +105,9 @@ pub fn remove_workspace<E>(
 
     let project = target.project();
     let plan_removal = |meta: &ProjectMeta| {
+        if !meta.workspaces.contains_key(target.name()) {
+            return Err(Error::WorkspaceNotFound(target.full_name()));
+        }
         if meta.default.as_deref() == Some(target.name()) {
             return Err(Error::IsDefaultWorkspace);
         }
@@ -118,12 +121,15 @@ pub fn remove_workspace<E>(
     }
 
     let lock = project.lock(options.lock_label)?;
-    let (plan, pending) = plan_removal(&project.metadata().read()?)?;
+    let meta = project.metadata().read()?;
+    let (plan, pending) = plan_removal(&meta)?;
     if pending != before {
         return Err(Error::RemovalPlanChanged.into());
     }
 
-    let wt = target.worktree().map_err(RemovalError::Worktree)?;
+    let wt = target
+        .verified_worktree(&meta)
+        .map_err(RemovalError::Worktree)?;
     let branch = wt.get_branch();
     wt.remove_worktree(&lock, options.force)
         .map_err(RemovalError::Worktree)?;

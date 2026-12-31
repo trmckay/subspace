@@ -189,6 +189,9 @@ fn clone_without_a_directory_uses_the_project_name() {
         json!(fixture.path("p").canonicalize().unwrap())
     );
     assert!(fixture.path("p/worktrees/main").exists());
+    let (ok, list) = fixture.run(&["-P", "p", "list"]);
+    assert!(ok, "{list}");
+    assert_eq!(list[0]["name"], result["workspace"]);
 }
 
 #[test]

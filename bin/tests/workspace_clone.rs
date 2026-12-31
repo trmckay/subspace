@@ -17,6 +17,12 @@ impl Fixture {
     }
 
     fn run(&self, workspace: Option<&str>, args: &[&str]) -> Value {
+        let (ok, result) = self.run_result(workspace, args);
+        assert!(ok, "{args:?}: {result}");
+        result
+    }
+
+    fn run_result(&self, workspace: Option<&str>, args: &[&str]) -> (bool, Value) {
         let output = Command::new(common::subspace_binary())
             .args(["--json", "--no-interactive"])
             .args(args)
@@ -38,12 +44,28 @@ impl Fixture {
             .env_remove("SUBSPACE_PROJECT")
             .output()
             .unwrap();
-        assert!(
+        (
             output.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stdout)
+            serde_json::from_slice(&output.stdout).unwrap(),
+        )
+    }
+
+    fn project(&self) -> std::path::PathBuf {
+        self.dir.path().join("p")
+    }
+
+    fn init_committed_project(&self) {
+        self.run(
+            None,
+            &[
+                "project",
+                "init",
+                self.project().to_str().unwrap(),
+                "--name",
+                "p",
+            ],
         );
-        serde_json::from_slice(&output.stdout).unwrap()
+        self.commit("main", "base");
     }
 
     fn commit(&self, workspace: &str, file: &str) {
@@ -139,4 +161,186 @@ fn clone_preserves_source_fork_point_for_rebase() {
     let show = fixture.run(Some("pr"), &["show"]);
     assert_eq!(show["parent"]["name"], "main");
     assert!(project.join("worktrees/source/inherited").exists());
+}
+
+#[test]
+fn a_standalone_clone_is_not_a_workspace_or_project_anchor() {
+    let fixture = Fixture::new();
+    fixture.init_committed_project();
+    let worktrees = fixture.project().join("worktrees");
+    fixture.git(&worktrees, &["clone", "-q", "main", "aaa"]);
+    fs::write(worktrees.join("aaa/keep"), "standalone data").unwrap();
+
+    let list = fixture.run(None, &["-P", "p", "list"]);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["name"], "main");
+    for (cwd, args) in [
+        (None, &["-P", "p", "-w", "aaa", "inspect", "workspace"][..]),
+        (Some("aaa"), &["inspect", "workspace"][..]),
+    ] {
+        let (ok, result) = fixture.run_result(cwd, args);
+        assert!(!ok, "{args:?}: {result}");
+    }
+    let (ok, result) = fixture.run_result(None, &["remove", "p/aaa", "--force"]);
+    assert!(!ok);
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("workspace not found")
+    );
+    assert!(!fixture.run_result(Some("main"), &["add", "aaa"]).0);
+
+    fixture.run(
+        None,
+        &["-P", "p", "add", "only-in-project", "HEAD", "--detach"],
+    );
+    fixture.run(Some("main"), &["remove", "only-in-project", "--force"]);
+    fs::rename(worktrees.join("main"), fixture.project().join("offline")).unwrap();
+    let (ok, result) = fixture.run_result(None, &["-P", "p", "add", "new", "main", "--detach"]);
+    assert!(!ok, "{result}");
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no valid worktree")
+    );
+    let repair = fixture.run(None, &["repair", "p"]);
+    assert_eq!(repair["pruned"], serde_json::json!(["main"]));
+    assert_eq!(
+        fixture.run(None, &["-P", "p", "list"]),
+        serde_json::json!([])
+    );
+    assert_eq!(
+        fs::read_to_string(worktrees.join("aaa/keep")).unwrap(),
+        "standalone data"
+    );
+}
+
+#[test]
+fn detached_root_registration_survives_rename_and_is_removed_by_repair() {
+    let fixture = Fixture::new();
+    fixture.init_committed_project();
+    let main = fixture.run(Some("main"), &["inspect", "workspace"]);
+    fixture.run(Some("main"), &["add", "detached", "--detach"]);
+    fixture.run(None, &["rename", "p/detached", "renamed"]);
+    let renamed = fixture.run(Some("renamed"), &["inspect", "workspace"]);
+    assert_eq!(renamed["head"], main["head"]);
+    assert!(renamed["branch"].is_null());
+    assert!(renamed["parent"].is_null());
+    fixture.run(Some("renamed"), &["branch", "survivor"]);
+
+    fs::remove_dir_all(fixture.project().join("worktrees/renamed")).unwrap();
+    assert!(
+        !fixture
+            .run_result(Some("main"), &["add", "renamed", "--detach"])
+            .0
+    );
+    let preview = fixture.run(None, &["repair", "p", "--dry-run"]);
+    assert_eq!(preview["pruned"], serde_json::json!(["renamed"]));
+    assert_eq!(
+        fixture.run(None, &["-P", "p", "list"])[1]["name"],
+        "renamed"
+    );
+    let applied = fixture.run(None, &["repair", "p"]);
+    assert_eq!(
+        applied["reparented"],
+        serde_json::json!([{"workspace": "survivor", "parent": null}])
+    );
+    assert!(fixture.run(Some("survivor"), &["inspect", "workspace"])["parent"].is_null());
+    fixture.run(Some("main"), &["add", "renamed", "--detach"]);
+}
+
+#[test]
+fn repair_reports_present_mismatches_without_rebuilding_them() {
+    let fixture = Fixture::new();
+    fixture.init_committed_project();
+    let worktrees = fixture.project().join("worktrees");
+    fixture.run(Some("main"), &["branch", "child"]);
+    fixture.git(&worktrees.join("child"), &["switch", "-q", "-c", "other"]);
+    fs::create_dir(worktrees.join("foreign")).unwrap();
+    fs::write(
+        worktrees.join("foreign/.git"),
+        "gitdir: /missing/worktrees/foreign\n",
+    )
+    .unwrap();
+    let link = fs::read(worktrees.join("child/.git")).unwrap();
+
+    let repair = fixture.run(None, &["repair", "p"]);
+    let mismatches = repair["unrepairable"].as_array().unwrap();
+    assert_eq!(mismatches.len(), 1);
+    assert_eq!(mismatches[0]["workspace"], "child");
+    assert_eq!(mismatches[0]["reason"], "branch_mismatch");
+    assert!(
+        !fixture
+            .run_result(None, &["remove", "p/child", "--force"])
+            .0
+    );
+    assert_eq!(fs::read(worktrees.join("child/.git")).unwrap(), link);
+    let branch = Command::new("git")
+        .arg("-C")
+        .arg(worktrees.join("child"))
+        .args(["branch", "--show-current"])
+        .output()
+        .unwrap();
+    assert!(branch.status.success());
+    assert_eq!(String::from_utf8(branch.stdout).unwrap().trim(), "other");
+    assert!(worktrees.join("foreign/.git").is_file());
+}
+
+#[test]
+fn repair_and_remove_leave_a_foreign_worktree_alone() {
+    let fixture = Fixture::new();
+    fixture.init_committed_project();
+    let worktrees = fixture.project().join("worktrees");
+    fixture.run(Some("main"), &["branch", "child"]);
+    let child = worktrees.join("child");
+    let offline = fixture.dir.path().join("offline");
+    fixture.git(
+        &worktrees.join("main"),
+        &[
+            "worktree",
+            "move",
+            child.to_str().unwrap(),
+            offline.to_str().unwrap(),
+        ],
+    );
+    fixture.git(
+        fixture.dir.path(),
+        &["clone", "-q", "p/worktrees/main", "foreign"],
+    );
+    fixture.git(
+        &fixture.dir.path().join("foreign"),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "child",
+            child.to_str().unwrap(),
+        ],
+    );
+    let link = fs::read(child.join(".git")).unwrap();
+
+    let repair = fixture.run(None, &["repair", "p"]);
+    assert_eq!(repair["unrepairable"][0]["workspace"], "child");
+    assert_eq!(repair["unrepairable"][0]["reason"], "wrong_repository");
+    let (ok, result) = fixture.run_result(None, &["remove", "p/child", "--force"]);
+    assert!(!ok, "{result}");
+    assert_eq!(fs::read(child.join(".git")).unwrap(), link);
+    assert!(offline.join(".git").is_file());
+}
+
+#[test]
+fn force_abort_without_stored_state_is_a_noop() {
+    let fixture = Fixture::new();
+    fixture.init_committed_project();
+    let original = fixture.run(Some("main"), &["inspect", "workspace"]);
+    for operation in ["merge", "rebase"] {
+        fixture.run(Some("main"), &[operation, "--abort", "--force"]);
+    }
+    assert_eq!(
+        fixture.run(Some("main"), &["inspect", "workspace"])["head"],
+        original["head"]
+    );
 }
